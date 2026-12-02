@@ -121,6 +121,16 @@ def ler_sem_cache(worksheet: str):
     return ler_planilha(worksheet)
 
 
+def acesso_aluno_ativo(valor) -> bool:
+    # Valores vazios preservam o acesso de planilhas já existentes.
+    if valor is None or pd.isna(valor):
+        return True
+    texto = str(valor).strip().lower()
+    if texto in ("", "nan", "none"):
+        return True
+    return texto not in ("false", "0", "não", "nao", "inativo", "desativado")
+
+
 # --- MONTADOR DE TREINOS ---
 COLUNAS_BIBLIOTECA_EXERCICIOS = [
     "exercicio", "grupo_muscular", "equipamento", "video_url", "instrucoes"
@@ -2029,13 +2039,23 @@ if not st.session_state.logado:
                 usuarios['email'] = usuarios['email'].astype(str).str.strip().str.lower()
                 usuarios['senha'] = usuarios['senha'].astype(str).str.strip()
 
-                if ((usuarios['email'] == email_input) & (usuarios['senha'] == senha_input)).any():
-                    st.session_state.logado = True
-                    st.session_state.email = email_input
-                    st.session_state.saindo = False
-                    salvar_login_persistente(email_input)
-                    time.sleep(0.8)
-                    login_ok = True
+                usuario_login = usuarios[
+                    (usuarios['email'] == email_input) & (usuarios['senha'] == senha_input)
+                ]
+                if not usuario_login.empty:
+                    acesso_liberado = (
+                        acesso_aluno_ativo(usuario_login.iloc[0].get('acesso_ativo', True))
+                        if email_input != EMAIL_COACH else True
+                    )
+                    if not acesso_liberado:
+                        st.error("Seu acesso está desativado. Entre em contato com o seu coach.")
+                    else:
+                        st.session_state.logado = True
+                        st.session_state.email = email_input
+                        st.session_state.saindo = False
+                        salvar_login_persistente(email_input)
+                        time.sleep(0.8)
+                        login_ok = True
                 else:
                     st.error("Credenciais inválidas.")
             except Exception:
@@ -2050,6 +2070,23 @@ if not st.session_state.logado:
 # ==========================================================
 else:
     salvar_login_persistente(st.session_state.email)
+
+    # Confere o acesso em toda abertura para que uma desativação tenha efeito imediato.
+    if st.session_state.email != EMAIL_COACH:
+        try:
+            df_acesso = ler_sem_cache("usuarios")
+            if not df_acesso.empty and "email" in df_acesso.columns:
+                df_acesso["email"] = df_acesso["email"].astype(str).str.strip().str.lower()
+                usuario_acesso = df_acesso[df_acesso["email"] == st.session_state.email.lower()]
+                if not usuario_acesso.empty and not acesso_aluno_ativo(usuario_acesso.iloc[0].get("acesso_ativo", True)):
+                    limpar_login_persistente()
+                    st.session_state.logado = False
+                    st.session_state.email = ""
+                    st.error("Seu acesso está desativado. Entre em contato com o seu coach.")
+                    st.stop()
+        except Exception:
+            # Uma falha temporária da planilha não deve desconectar um aluno indevidamente.
+            pass
 
     # ---- SIDEBAR ----
     st.sidebar.markdown(
@@ -2151,117 +2188,119 @@ else:
             df_usuarios['email'] = df_usuarios['email'].astype(str).str.strip().str.lower()
             df_alunos_coach = df_usuarios[df_usuarios['email'] != EMAIL_COACH.lower()].copy()
 
-            # ---- CONTROLE GERAL DE TREINOS ----
-            hoje = datetime.now().date()
-            registros_validos = pd.DataFrame()
-            if not df_coach.empty and 'email_aluno' in df_coach.columns and 'data' in df_coach.columns:
-                registros_validos = df_coach.copy()
-                registros_validos['email_aluno'] = registros_validos['email_aluno'].astype(str).str.strip().str.lower()
-                registros_validos['data_dt'] = parse_data_br(registros_validos['data'])
-                registros_validos = registros_validos.dropna(subset=['data_dt'])
-                registros_validos['data_dia'] = registros_validos['data_dt'].dt.date
+            # Sem aluno selecionado, o coach vê o panorama de toda a carteira.
+            if nome_aluno_sidebar == 'Nenhum aluno selecionado':
+                # ---- CONTROLE GERAL DE TREINOS ----
+                hoje = datetime.now().date()
+                registros_validos = pd.DataFrame()
+                if not df_coach.empty and 'email_aluno' in df_coach.columns and 'data' in df_coach.columns:
+                    registros_validos = df_coach.copy()
+                    registros_validos['email_aluno'] = registros_validos['email_aluno'].astype(str).str.strip().str.lower()
+                    registros_validos['data_dt'] = parse_data_br(registros_validos['data'])
+                    registros_validos = registros_validos.dropna(subset=['data_dt'])
+                    registros_validos['data_dia'] = registros_validos['data_dt'].dt.date
 
-            linhas_controle = []
-            for _, aluno in df_alunos_coach.iterrows():
-                email_aluno = str(aluno.get('email', '')).strip().lower()
-                nome_aluno = str(aluno.get('nome', email_aluno)).strip() or email_aluno
-                hist_aluno = registros_validos[registros_validos['email_aluno'] == email_aluno] if not registros_validos.empty else pd.DataFrame()
-                ultima_data = hist_aluno['data_dia'].max() if not hist_aluno.empty else None
-                dias_sem = (hoje - ultima_data).days if ultima_data else None
-                treinou_hoje = ultima_data == hoje if ultima_data else False
-                try:
-                    meta_semanal = int(float(aluno.get('treinos_semanais', 0) or 0))
-                except Exception:
-                    meta_semanal = 0
-                inicio_semana = hoje - timedelta(days=hoje.weekday())
-                treinos_semana = (
-                    hist_aluno[hist_aluno['data_dia'] >= inicio_semana]['data_dia'].nunique()
-                    if not hist_aluno.empty else 0
-                )
-                if meta_semanal > 0:
-                    if treinos_semana >= meta_semanal:
-                        frequencia_semana = f'🟢 {treinos_semana}/{meta_semanal}'
-                    elif hoje.weekday() >= 4:
-                        frequencia_semana = f'🔴 {treinos_semana}/{meta_semanal}'
+                linhas_controle = []
+                for _, aluno in df_alunos_coach.iterrows():
+                    email_aluno = str(aluno.get('email', '')).strip().lower()
+                    nome_aluno = str(aluno.get('nome', email_aluno)).strip() or email_aluno
+                    hist_aluno = registros_validos[registros_validos['email_aluno'] == email_aluno] if not registros_validos.empty else pd.DataFrame()
+                    ultima_data = hist_aluno['data_dia'].max() if not hist_aluno.empty else None
+                    dias_sem = (hoje - ultima_data).days if ultima_data else None
+                    treinou_hoje = ultima_data == hoje if ultima_data else False
+                    try:
+                        meta_semanal = int(float(aluno.get('treinos_semanais', 0) or 0))
+                    except Exception:
+                        meta_semanal = 0
+                    inicio_semana = hoje - timedelta(days=hoje.weekday())
+                    treinos_semana = (
+                        hist_aluno[hist_aluno['data_dia'] >= inicio_semana]['data_dia'].nunique()
+                        if not hist_aluno.empty else 0
+                    )
+                    if meta_semanal > 0:
+                        if treinos_semana >= meta_semanal:
+                            frequencia_semana = f'🟢 {treinos_semana}/{meta_semanal}'
+                        elif hoje.weekday() >= 4:
+                            frequencia_semana = f'🔴 {treinos_semana}/{meta_semanal}'
+                        else:
+                            frequencia_semana = f'🟡 {treinos_semana}/{meta_semanal}'
                     else:
-                        frequencia_semana = f'🟡 {treinos_semana}/{meta_semanal}'
-                else:
-                    frequencia_semana = '-'
-                if treinou_hoje:
-                    situacao = '🟢 Treinou hoje'
-                    ordem_situacao = 1
-                elif dias_sem is None:
-                    situacao = '🔴 Sem registro'
-                    ordem_situacao = 3
-                elif dias_sem <= 3:
-                    unidade = 'dia' if dias_sem == 1 else 'dias'
-                    situacao = f'🟡 {dias_sem} {unidade} sem treinar'
-                    ordem_situacao = 2
-                else:
-                    situacao = f'🔴 {dias_sem} dias sem treinar'
-                    ordem_situacao = 3
-                linhas_controle.append({
-                    'Aluno': nome_aluno,
-                    'Último treino': ultima_data.strftime('%d/%m/%Y') if ultima_data else '-',
-                    'Situação': situacao,
-                    'Meta semanal': frequencia_semana,
-                    '_dias_ordem': dias_sem if dias_sem is not None else 9999,
-                    '_ordem': ordem_situacao
-                })
-
-            df_controle = pd.DataFrame(linhas_controle)
-            st.markdown('### 📌 Frequência')
-            if df_controle.empty:
-                st.info('Nenhum aluno cadastrado.')
-            else:
-                st.dataframe(
-                    df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(columns=['_ordem', '_dias_ordem']),
-                    hide_index=True,
-                    use_container_width=True
-                )
-
-            st.markdown('### 💳 Pagamentos')
-            try:
-                df_pag_resumo = carregar_pagamentos_seguro()
-                linhas_pag_resumo = []
-                for _, aluno_pag in df_alunos_coach.iterrows():
-                    info_pag = status_pagamento_aluno(aluno_pag, df_pag_resumo)
-                    nome_pag = str(aluno_pag.get('nome', info_pag['email'])).strip() or info_pag['email']
-                    vencimento_pag = info_pag['vencimento']
-                    dias_pag = info_pag['dias']
-                    if info_pag['pago']:
-                        status_pag = f"🟢 {info_pag['status']}"
-                        ordem_pag = 3
-                    elif dias_pag is None:
-                        status_pag = '⚪ Sem vencimento cadastrado'
-                        ordem_pag = 4
-                    elif dias_pag < 0:
-                        status_pag = f"🔴 {info_pag['status']}"
-                        ordem_pag = 1
-                    elif dias_pag <= 5:
-                        status_pag = f"🟡 {info_pag['status']}"
-                        ordem_pag = 2
+                        frequencia_semana = '-'
+                    if treinou_hoje:
+                        situacao = '🟢 Treinou hoje'
+                        ordem_situacao = 1
+                    elif dias_sem is None:
+                        situacao = '🔴 Sem registro'
+                        ordem_situacao = 3
+                    elif dias_sem <= 3:
+                        unidade = 'dia' if dias_sem == 1 else 'dias'
+                        situacao = f'🟡 {dias_sem} {unidade} sem treinar'
+                        ordem_situacao = 2
                     else:
-                        status_pag = f"⚪ {info_pag['status']}"
-                        ordem_pag = 3
-                    linhas_pag_resumo.append({
-                        'Aluno': nome_pag,
-                        'Vencimento cadastrado': vencimento_pag.strftime('%d/%m/%Y') if vencimento_pag else '-',
-                        'Status': status_pag,
-                        '_ordem': ordem_pag,
-                        '_dias': dias_pag if dias_pag is not None else 9999,
+                        situacao = f'🔴 {dias_sem} dias sem treinar'
+                        ordem_situacao = 3
+                    linhas_controle.append({
+                        'Aluno': nome_aluno,
+                        'Último treino': ultima_data.strftime('%d/%m/%Y') if ultima_data else '-',
+                        'Situação': situacao,
+                        'Meta semanal': frequencia_semana,
+                        '_dias_ordem': dias_sem if dias_sem is not None else 9999,
+                        '_ordem': ordem_situacao
                     })
-                df_pag_resumo_tabela = pd.DataFrame(linhas_pag_resumo)
-                if df_pag_resumo_tabela.empty:
-                    st.info('Nenhum aluno para acompanhar pagamentos.')
+
+                df_controle = pd.DataFrame(linhas_controle)
+                st.markdown('### 📌 Frequência')
+                if df_controle.empty:
+                    st.info('Nenhum aluno cadastrado.')
                 else:
                     st.dataframe(
-                        df_pag_resumo_tabela.sort_values(['_ordem', '_dias', 'Aluno']).drop(columns=['_ordem', '_dias']),
+                        df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(columns=['_ordem', '_dias_ordem']),
                         hide_index=True,
                         use_container_width=True
                     )
-            except Exception as e:
-                st.error(f'Erro ao carregar pagamentos: {e}')
+
+                st.markdown('### 💳 Pagamentos')
+                try:
+                    df_pag_resumo = carregar_pagamentos_seguro()
+                    linhas_pag_resumo = []
+                    for _, aluno_pag in df_alunos_coach.iterrows():
+                        info_pag = status_pagamento_aluno(aluno_pag, df_pag_resumo)
+                        nome_pag = str(aluno_pag.get('nome', info_pag['email'])).strip() or info_pag['email']
+                        vencimento_pag = info_pag['vencimento']
+                        dias_pag = info_pag['dias']
+                        if info_pag['pago']:
+                            status_pag = f"🟢 {info_pag['status']}"
+                            ordem_pag = 3
+                        elif dias_pag is None:
+                            status_pag = '⚪ Sem vencimento cadastrado'
+                            ordem_pag = 4
+                        elif dias_pag < 0:
+                            status_pag = f"🔴 {info_pag['status']}"
+                            ordem_pag = 1
+                        elif dias_pag <= 5:
+                            status_pag = f"🟡 {info_pag['status']}"
+                            ordem_pag = 2
+                        else:
+                            status_pag = f"⚪ {info_pag['status']}"
+                            ordem_pag = 3
+                        linhas_pag_resumo.append({
+                            'Aluno': nome_pag,
+                            'Vencimento cadastrado': vencimento_pag.strftime('%d/%m/%Y') if vencimento_pag else '-',
+                            'Status': status_pag,
+                            '_ordem': ordem_pag,
+                            '_dias': dias_pag if dias_pag is not None else 9999,
+                        })
+                    df_pag_resumo_tabela = pd.DataFrame(linhas_pag_resumo)
+                    if df_pag_resumo_tabela.empty:
+                        st.info('Nenhum aluno para acompanhar pagamentos.')
+                    else:
+                        st.dataframe(
+                            df_pag_resumo_tabela.sort_values(['_ordem', '_dias', 'Aluno']).drop(columns=['_ordem', '_dias']),
+                            hide_index=True,
+                            use_container_width=True
+                        )
+                except Exception as e:
+                    st.error(f'Erro ao carregar pagamentos: {e}')
 
             st.divider()
             if df_alunos_coach.empty:
@@ -2281,6 +2320,30 @@ else:
             nome_sel = str(nome_aluno_sidebar)
             email_vinculado = aluno_selecionado['email'].iloc[0]
             st.markdown(f"### 👤 Detalhe de {html.escape(nome_sel)}")
+
+            with st.expander("Acesso ao aplicativo", expanded=False):
+                acesso_atual = acesso_aluno_ativo(aluno_selecionado.iloc[0].get('acesso_ativo', True))
+                acesso_desejado = st.checkbox(
+                    "Acesso ativo",
+                    value=acesso_atual,
+                    key=f"acesso_ativo_{email_vinculado}"
+                )
+                if st.button("Atualizar acesso", key=f"atualizar_acesso_{email_vinculado}", use_container_width=True):
+                    try:
+                        df_usuarios_acesso = df_usuarios.copy()
+                        if 'acesso_ativo' not in df_usuarios_acesso.columns:
+                            df_usuarios_acesso['acesso_ativo'] = True
+                        mascara_acesso = (
+                            df_usuarios_acesso['email'].astype(str).str.strip().str.lower() == email_vinculado
+                        )
+                        df_usuarios_acesso.loc[mascara_acesso, 'acesso_ativo'] = bool(acesso_desejado)
+                        conn.update(worksheet='usuarios', data=df_usuarios_acesso)
+                        ler_planilha.clear()
+                        status_acesso = 'ativado' if acesso_desejado else 'desativado'
+                        st.success(f'Acesso de {nome_sel} {status_acesso} com sucesso.')
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f'Não foi possível atualizar o acesso: {e}')
 
             st.divider()
             st.markdown("#### Meta de frequência")
