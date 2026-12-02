@@ -105,8 +105,16 @@ def erro_quota_google(exc) -> bool:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def ler_planilha(worksheet: str):
-    # O cache é controlado apenas aqui. Após uma gravação, clear() força leitura nova.
-    return conn.read(worksheet=worksheet, ttl=0)
+    # Falhas pontuais do Google Sheets são comuns; tenta novamente antes de propagar o erro.
+    ultimo_erro = None
+    for tentativa in range(3):
+        try:
+            return conn.read(worksheet=worksheet, ttl=0)
+        except Exception as erro:
+            ultimo_erro = erro
+            if tentativa < 2:
+                time.sleep(0.8 * (tentativa + 1))
+    raise ultimo_erro
 
 def ler_sem_cache(worksheet: str):
     # Mantido por compatibilidade: todas as seções compartilham a mesma leitura.
@@ -2116,8 +2124,12 @@ else:
                     "O Google Sheets está processando muitas consultas neste momento. "
                     "Aguarde cerca de 60 segundos antes de atualizar o painel."
                 )
-                st.stop()
-            raise
+            else:
+                st.error(
+                    "Não foi possível carregar as métricas agora. A conexão com a planilha será "
+                    "tentada novamente ao atualizar a página."
+                )
+            st.stop()
 
         if not df_usuarios.empty:
             df_usuarios['email'] = df_usuarios['email'].astype(str).str.strip().str.lower()
