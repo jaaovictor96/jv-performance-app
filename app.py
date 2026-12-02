@@ -2725,8 +2725,19 @@ else:
             df_u_alerta['email'] = df_u_alerta['email'].astype(str).str.strip().str.lower()
             linha_pag_aluno = df_u_alerta[df_u_alerta['email'] == st.session_state.email.lower()]
             if not linha_pag_aluno.empty:
-                info_pag_aluno = status_pagamento_aluno(linha_pag_aluno.iloc[0], df_pag_aluno_alerta)
+                aluno_pagamento = linha_pag_aluno.iloc[0]
+                info_pag_aluno = status_pagamento_aluno(aluno_pagamento, df_pag_aluno_alerta)
                 venc_txt = info_pag_aluno['vencimento'].strftime('%d/%m/%Y') if info_pag_aluno['vencimento'] else ''
+                chave_pix_aluno = str(_valor_linha(aluno_pagamento, ['chave_pix'], '')).strip()
+                if not chave_pix_aluno:
+                    coluna_email_pix = _coluna_email_pagamento(df_pag_aluno_alerta)
+                    if coluna_email_pix and 'chave_pix' in df_pag_aluno_alerta.columns:
+                        pix_historico = df_pag_aluno_alerta[
+                            df_pag_aluno_alerta[coluna_email_pix].astype(str).str.strip().str.lower()
+                            == st.session_state.email.lower()
+                        ]
+                        if not pix_historico.empty:
+                            chave_pix_aluno = str(pix_historico.iloc[-1].get('chave_pix', '') or '').strip()
 
                 if info_pag_aluno.get('bloqueado', False):
                     st.markdown(
@@ -2739,6 +2750,9 @@ else:
                         "O acesso à consultoria está temporariamente bloqueado."
                     )
                     st.info("Assim que o pagamento for confirmado pelo coach, seu acesso será liberado automaticamente.")
+                    if chave_pix_aluno and chave_pix_aluno.lower() not in ('nan', 'none'):
+                        st.caption("Chave PIX para regularização")
+                        st.code(chave_pix_aluno, language=None)
                     st.stop()
 
                 if info_pag_aluno['alertar_aluno']:
@@ -2755,6 +2769,9 @@ else:
                             <div class='coach-alert-texto'>{html.escape(texto_pag)}</div>
                         </div>
                     """, unsafe_allow_html=True)
+                    if chave_pix_aluno and chave_pix_aluno.lower() not in ('nan', 'none'):
+                        st.caption("Chave PIX para pagamento")
+                        st.code(chave_pix_aluno, language=None)
         except Exception:
             # Uma falha temporária da planilha não deve bloquear o aluno indevidamente.
             pass
