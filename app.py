@@ -2126,12 +2126,25 @@ else:
                 df_alunos_sidebar = df_alunos_sidebar[
                     df_alunos_sidebar['email'] != EMAIL_COACH.lower()
                 ].copy().sort_values('nome', key=lambda s: s.astype(str).str.lower())
-                opcoes_sidebar = ['Nenhum aluno selecionado'] + df_alunos_sidebar['nome'].dropna().astype(str).tolist()
-                nome_aluno_sidebar = st.sidebar.selectbox(
+                df_alunos_sidebar['_nome_base'] = df_alunos_sidebar['nome'].fillna('').astype(str).str.strip()
+                df_alunos_sidebar['_rotulo_sidebar'] = df_alunos_sidebar.apply(
+                    lambda aluno: (
+                        f"🔴 {aluno['_nome_base']} · INATIVO"
+                        if not acesso_aluno_ativo(aluno.get('acesso_ativo', True))
+                        else aluno['_nome_base']
+                    ),
+                    axis=1
+                )
+                mapa_alunos_sidebar = dict(
+                    zip(df_alunos_sidebar['_rotulo_sidebar'], df_alunos_sidebar['_nome_base'])
+                )
+                opcoes_sidebar = ['Nenhum aluno selecionado'] + list(mapa_alunos_sidebar.keys())
+                aluno_rotulo_sidebar = st.sidebar.selectbox(
                     "Aluno para movimentar",
                     opcoes_sidebar,
                     key="coach_aluno_sidebar_select"
                 )
+                nome_aluno_sidebar = mapa_alunos_sidebar.get(aluno_rotulo_sidebar, 'Nenhum aluno selecionado')
             else:
                 st.sidebar.info("Nenhum aluno cadastrado.")
         except Exception:
