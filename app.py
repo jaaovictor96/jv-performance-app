@@ -2075,15 +2075,31 @@ else:
     st.sidebar.divider()
 
     # ---- PAINEL DO COACH ----
-    ativar_dashboard = False
+    ativar_dashboard = st.session_state.email == EMAIL_COACH
     mostrar_montador_sidebar = False
+    nome_aluno_sidebar = 'Nenhum aluno selecionado'
     if st.session_state.email == EMAIL_COACH:
         st.sidebar.divider()
         st.sidebar.subheader("🛠 PAINEL DO COACH")
-        ativar_dashboard = st.sidebar.checkbox(
-            "Visualizar Métricas",
-            key="coach_dashboard_visivel"
-        )
+        st.sidebar.caption("Visão geral e movimentação de alunos")
+        try:
+            df_alunos_sidebar = ler_sem_cache("usuarios")
+            if not df_alunos_sidebar.empty and {'email', 'nome'}.issubset(df_alunos_sidebar.columns):
+                df_alunos_sidebar['email'] = df_alunos_sidebar['email'].astype(str).str.strip().str.lower()
+                df_alunos_sidebar = df_alunos_sidebar[
+                    df_alunos_sidebar['email'] != EMAIL_COACH.lower()
+                ].copy().sort_values('nome', key=lambda s: s.astype(str).str.lower())
+                opcoes_sidebar = ['Nenhum aluno selecionado'] + df_alunos_sidebar['nome'].dropna().astype(str).tolist()
+                nome_aluno_sidebar = st.sidebar.selectbox(
+                    "Aluno para movimentar",
+                    opcoes_sidebar,
+                    key="coach_aluno_sidebar_select"
+                )
+            else:
+                st.sidebar.info("Nenhum aluno cadastrado.")
+        except Exception:
+            st.sidebar.warning("Não foi possível carregar os alunos agora.")
+
         st.sidebar.divider()
         mostrar_montador_sidebar = st.sidebar.checkbox(
             "🏋️ Montador de Treinos",
@@ -2251,15 +2267,20 @@ else:
             if df_alunos_coach.empty:
                 st.info("Nenhum aluno cadastrado para acompanhamento.")
                 st.stop()
-            st.markdown("### 👤 Detalhe do Aluno")
-            df_alunos_select = df_alunos_coach.sort_values('nome', key=lambda s: s.astype(str).str.lower()).copy()
-            opcoes_alunos = ['Nenhum aluno selecionado'] + df_alunos_select['nome'].dropna().unique().tolist()
-            nome_sel = st.selectbox("Selecione o Aluno:", opcoes_alunos, index=0)
-            if nome_sel == 'Nenhum aluno selecionado':
-                st.info('Selecione um aluno para visualizar calendário, protocolo, check-ins, relatório e pagamento.')
+            if nome_aluno_sidebar == 'Nenhum aluno selecionado':
+                st.info('Selecione um aluno na barra lateral para abrir o detalhe e fazer movimentações.')
                 st.stop()
-            email_vinculado = df_alunos_select[df_alunos_select['nome'] == nome_sel]['email'].iloc[0]
 
+            df_alunos_select = df_alunos_coach.sort_values('nome', key=lambda s: s.astype(str).str.lower()).copy()
+            aluno_selecionado = df_alunos_select[
+                df_alunos_select['nome'].astype(str) == str(nome_aluno_sidebar)
+            ]
+            if aluno_selecionado.empty:
+                st.warning('O aluno selecionado não foi encontrado. Escolha novamente na barra lateral.')
+                st.stop()
+            nome_sel = str(nome_aluno_sidebar)
+            email_vinculado = aluno_selecionado['email'].iloc[0]
+            st.markdown(f"### 👤 Detalhe de {html.escape(nome_sel)}")
 
             st.divider()
             st.markdown("#### Meta de frequência")
