@@ -125,10 +125,12 @@ def acesso_aluno_ativo(valor) -> bool:
     # Valores vazios preservam o acesso de planilhas já existentes.
     if valor is None or pd.isna(valor):
         return True
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        return float(valor) != 0
     texto = str(valor).strip().lower()
     if texto in ("", "nan", "none"):
         return True
-    return texto not in ("false", "0", "não", "nao", "inativo", "desativado")
+    return texto not in ("false", "0", "0.0", "não", "nao", "inativo", "desativado")
 
 
 # --- MONTADOR DE TREINOS ---
@@ -2195,7 +2197,7 @@ else:
                                 "valor": float(novo_aluno_valor),
                                 "vencimento": int(novo_aluno_vencimento),
                                 "chave_pix": nova_chave_pix.strip(),
-                                "acesso_ativo": True,
+                                "acesso_ativo": "ativo",
                                 "treinos_semanais": 0,
                             })
                             df_novos_alunos = pd.concat(
@@ -2407,11 +2409,15 @@ else:
                     try:
                         df_usuarios_acesso = df_usuarios.copy()
                         if 'acesso_ativo' not in df_usuarios_acesso.columns:
-                            df_usuarios_acesso['acesso_ativo'] = True
+                            df_usuarios_acesso['acesso_ativo'] = ''
+                        # A planilha pode trazer a coluna inteira como float por estar vazia.
+                        df_usuarios_acesso['acesso_ativo'] = df_usuarios_acesso['acesso_ativo'].astype('object')
                         mascara_acesso = (
                             df_usuarios_acesso['email'].astype(str).str.strip().str.lower() == email_vinculado
                         )
-                        df_usuarios_acesso.loc[mascara_acesso, 'acesso_ativo'] = bool(acesso_desejado)
+                        df_usuarios_acesso.loc[mascara_acesso, 'acesso_ativo'] = (
+                            'ativo' if acesso_desejado else 'inativo'
+                        )
                         conn.update(worksheet='usuarios', data=df_usuarios_acesso)
                         ler_planilha.clear()
                         status_acesso = 'ativado' if acesso_desejado else 'desativado'
