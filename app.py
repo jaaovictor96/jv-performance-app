@@ -2150,6 +2150,68 @@ else:
         except Exception:
             st.sidebar.warning("Não foi possível carregar os alunos agora.")
 
+        with st.sidebar.expander("Adicionar novo aluno", expanded=False):
+            with st.form("form_novo_aluno_sidebar", clear_on_submit=True):
+                novo_aluno_nome = st.text_input("Nome completo")
+                novo_aluno_email = st.text_input("E-mail").strip().lower()
+                nova_senha_inicial = st.text_input("Senha inicial", type="password")
+                col_valor, col_vencimento = st.columns(2)
+                with col_valor:
+                    novo_aluno_valor = st.number_input(
+                        "Mensalidade (R$)", min_value=0.0, value=0.0, step=10.0
+                    )
+                with col_vencimento:
+                    novo_aluno_vencimento = st.number_input(
+                        "Dia do vencimento", min_value=1, max_value=31, value=10, step=1
+                    )
+                nova_chave_pix = st.text_input("Chave PIX (opcional)")
+                cadastrar_aluno = st.form_submit_button("Cadastrar aluno", use_container_width=True)
+
+            if cadastrar_aluno:
+                if not novo_aluno_nome.strip() or not novo_aluno_email or not nova_senha_inicial.strip():
+                    st.warning("Informe nome, e-mail e senha inicial.")
+                elif "@" not in novo_aluno_email:
+                    st.warning("Informe um e-mail válido.")
+                else:
+                    try:
+                        df_novos_alunos = ler_sem_cache("usuarios").copy()
+                        if "email" not in df_novos_alunos.columns:
+                            df_novos_alunos["email"] = ""
+                        emails_existentes = df_novos_alunos["email"].astype(str).str.strip().str.lower()
+                        if (emails_existentes == novo_aluno_email).any():
+                            st.warning("Já existe um aluno cadastrado com este e-mail.")
+                        else:
+                            for coluna in [
+                                "nome", "email", "senha", "valor", "vencimento",
+                                "chave_pix", "acesso_ativo", "treinos_semanais"
+                            ]:
+                                if coluna not in df_novos_alunos.columns:
+                                    df_novos_alunos[coluna] = ""
+                            novo_registro = {coluna: "" for coluna in df_novos_alunos.columns}
+                            novo_registro.update({
+                                "nome": novo_aluno_nome.strip(),
+                                "email": novo_aluno_email,
+                                "senha": nova_senha_inicial.strip(),
+                                "valor": float(novo_aluno_valor),
+                                "vencimento": int(novo_aluno_vencimento),
+                                "chave_pix": nova_chave_pix.strip(),
+                                "acesso_ativo": True,
+                                "treinos_semanais": 0,
+                            })
+                            df_novos_alunos = pd.concat(
+                                [df_novos_alunos, pd.DataFrame([novo_registro])],
+                                ignore_index=True
+                            )
+                            conn.update(worksheet="usuarios", data=df_novos_alunos)
+                            ler_planilha.clear()
+                            st.success(f"{novo_aluno_nome.strip()} foi cadastrado com acesso ativo.")
+                            st.rerun()
+                    except Exception as e:
+                        if erro_quota_google(e):
+                            st.warning("O Google Sheets está temporariamente ocupado. Aguarde um minuto e tente novamente.")
+                        else:
+                            st.error(f"Não foi possível cadastrar o aluno: {e}")
+
         st.sidebar.divider()
         mostrar_montador_sidebar = st.sidebar.checkbox(
             "🏋️ Montador de Treinos",
