@@ -171,7 +171,14 @@ def ler_aba_opcional(worksheet, colunas):
 def normalizar_editor_treino(df):
     df_editor = dataframe_com_colunas(df, COLUNAS_EDITOR_TREINO)[COLUNAS_EDITOR_TREINO].copy()
     if df_editor.empty:
-        return pd.DataFrame(columns=COLUNAS_EDITOR_TREINO)
+        return pd.DataFrame({
+            "ordem": pd.Series(dtype="int64"),
+            "exercicio": pd.Series(dtype="object"),
+            "series": pd.Series(dtype="int64"),
+            "reps": pd.Series(dtype="int64"),
+            "observacoes": pd.Series(dtype="object"),
+            "video_url": pd.Series(dtype="object"),
+        })
 
     df_editor["exercicio"] = df_editor["exercicio"].fillna("").astype(str).str.strip()
     df_editor = df_editor[df_editor["exercicio"] != ""].copy()
@@ -211,24 +218,77 @@ def preparar_catalogo_exercicios(df_treinos, df_biblioteca):
     return catalogo.sort_values("exercicio", key=lambda s: s.str.lower()).reset_index(drop=True)
 
 
+def preparar_sugestoes_exercicios(df_treinos, email_aluno=""):
+    """Retorna séries e reps padrão para cada exercício com base no histórico cadastrado."""
+    sugestoes = {}
+    if df_treinos is None or df_treinos.empty:
+        return sugestoes
+    base = dataframe_com_colunas(df_treinos, ["email_aluno", "exercicio", "series", "reps"]).copy()
+    base["exercicio_chave"] = base["exercicio"].fillna("").astype(str).str.strip().str.lower()
+    base["series_num"] = pd.to_numeric(base["series"], errors="coerce").fillna(0).astype(int)
+    base["reps_num"] = pd.to_numeric(base["reps"], errors="coerce").fillna(0).astype(int)
+    base = base[(base["exercicio_chave"] != "") & (base["series_num"] > 0) & (base["reps_num"] > 0)]
+    for _, linha in base.iterrows():
+        sugestoes[linha["exercicio_chave"]] = (int(linha["series_num"]), int(linha["reps_num"]))
+    email_norm = str(email_aluno or "").strip().lower()
+    if email_norm:
+        base_aluno = base[base["email_aluno"].fillna("").astype(str).str.strip().str.lower() == email_norm]
+        for _, linha in base_aluno.iterrows():
+            sugestoes[linha["exercicio_chave"]] = (int(linha["series_num"]), int(linha["reps_num"]))
+    return sugestoes
+
+
+def mesclar_edicao_tabela(linhas_editadas, linhas_base, catalogo_exercicios):
+    """Preserva video_url oculto da tabela principal ao consolidar edições do data_editor."""
+    videos = {}
+    if catalogo_exercicios is not None and not catalogo_exercicios.empty:
+        for _, linha in dataframe_com_colunas(catalogo_exercicios, ["exercicio", "video_url"]).iterrows():
+            chave = str(linha.get("exercicio", "")).strip().lower()
+            url = str(linha.get("video_url", "")).strip()
+            if chave and url and chave not in videos:
+                videos[chave] = url
+    if linhas_base is not None and not linhas_base.empty:
+        for _, linha in dataframe_com_colunas(linhas_base, ["exercicio", "video_url"]).iterrows():
+            chave = str(linha.get("exercicio", "")).strip().lower()
+            url = str(linha.get("video_url", "")).strip()
+            if chave and url:
+                videos[chave] = url
+
+    consolidado = dataframe_com_colunas(linhas_editadas, COLUNAS_EDITOR_TREINO).copy()
+    if not consolidado.empty:
+        consolidado["video_url"] = consolidado.apply(
+            lambda r: str(r.get("video_url", "")).strip()
+            or videos.get(str(r.get("exercicio", "")).strip().lower(), ""),
+            axis=1,
+        )
+    return normalizar_editor_treino(consolidado)
+
+
 def iniciar_montador_treino(email, treino_nome, linhas, origem="novo"):
-    st.session_state.montador_email = str(email).strip().lower()
+    email_norm = str(email).strip().lower()
+    st.session_state.montador_email = email_norm
     st.session_state.montador_treino_nome = str(treino_nome).strip()
     st.session_state.montador_treino_original = str(treino_nome).strip() if origem == "protocolo" else ""
     st.session_state.montador_linhas = normalizar_editor_treino(linhas)
     st.session_state.montador_origem = origem
     st.session_state.montador_versao = int(st.session_state.get("montador_versao", 0)) + 1
-    for flag in ("salvar_modelo_aberto", "confirmar_arquivamento_treino", "confirmar_exclusao_treino"):
+    for flag in (
+        "salvar_modelo_aberto", "confirmar_arquivamento_treino",
+        "confirmar_exclusao_treino", f"modo_novo_ex_{email_norm}"
+    ):
         st.session_state.pop(flag, None)
 
 
 def apagar_montador_treino():
+    email_atual = str(st.session_state.get("montador_email", "")).strip().lower()
     for chave in [
         "montador_email", "montador_treino_nome", "montador_treino_original",
         "montador_linhas", "montador_origem",
         "salvar_modelo_aberto", "confirmar_arquivamento_treino", "confirmar_exclusao_treino"
     ]:
         st.session_state.pop(chave, None)
+    if email_atual:
+        st.session_state.pop(f"modo_novo_ex_{email_atual}", None)
     st.session_state.montador_versao = int(st.session_state.get("montador_versao", 0)) + 1
 
 
@@ -349,8 +409,80 @@ def render_aba_biblioteca_exercicios(df_biblioteca_montador, key_suffix=''):
                     st.error(f'Não foi possível salvar o exercício: {e}')
 
 
-def render_editor_protocolo(email_vinculado, nome_sel, catalogo_exercicios, fechar_ao_publicar=False):
-    """Renderiza o editor completo de rascunho/publicação de um treino."""
+def render_aba_copiar_de_aluno(df_treinos_todos, df_alunos_coach, email_destino):
+    """Permite copiar um treino já existente de outro aluno para o aluno atual."""
+    if df_treinos_todos is None or df_treinos_todos.empty:
+        st.info('Ainda não há treinos cadastrados para copiar.')
+        return
+
+    base = dataframe_com_colunas(
+        df_treinos_todos, ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+    ).copy()
+    base['email_aluno'] = base['email_aluno'].fillna('').astype(str).str.strip().str.lower()
+    base['treino_nome'] = base['treino_nome'].fillna('').astype(str).str.strip()
+    base = base[(base['email_aluno'] != '') & (base['email_aluno'] != email_destino) & (base['treino_nome'] != '')]
+    if base.empty:
+        st.info('Nenhum outro aluno possui protocolos cadastrados ainda.')
+        return
+
+    mapa_nomes = {}
+    if df_alunos_coach is not None and not df_alunos_coach.empty:
+        for _, aluno in df_alunos_coach.iterrows():
+            em = str(aluno.get('email', '')).strip().lower()
+            nm = str(aluno.get('nome', '')).strip() or em
+            if em:
+                mapa_nomes[em] = nm
+
+    emails_origem = sorted(
+        base['email_aluno'].unique().tolist(),
+        key=lambda em: mapa_nomes.get(em, em).lower()
+    )
+    opcoes_rotulos = {
+        f"{mapa_nomes.get(em, em)} ({em})": em for em in emails_origem
+    }
+    col_al, col_tr = st.columns(2)
+    with col_al:
+        rotulo_origem = st.selectbox(
+            'Aluno de origem',
+            list(opcoes_rotulos.keys()),
+            key=f'copiar_aluno_origem_{email_destino}'
+        )
+        email_origem = opcoes_rotulos[rotulo_origem]
+    treinos_origem = sorted(
+        base[base['email_aluno'] == email_origem]['treino_nome'].unique().tolist(),
+        key=str.lower
+    )
+    with col_tr:
+        treino_origem = st.selectbox(
+            'Treino para copiar',
+            treinos_origem,
+            key=f'copiar_treino_origem_{email_destino}'
+        )
+    if st.button(
+        '📋 Copiar para este aluno',
+        key=f'btn_copiar_aluno_{email_destino}',
+        use_container_width=True
+    ):
+        linhas_copia = base[
+            (base['email_aluno'] == email_origem) & (base['treino_nome'] == treino_origem)
+        ]
+        iniciar_montador_treino(
+            email_destino,
+            treino_origem,
+            preparar_exercicios_editor(linhas_copia),
+            'novo'
+        )
+        st.rerun()
+
+
+def render_editor_protocolo(
+    email_vinculado,
+    nome_sel,
+    catalogo_exercicios,
+    df_treinos_todos=None,
+    fechar_ao_publicar=False
+):
+    """Renderiza o editor direto e simplificado de treino."""
     versao_montador = st.session_state.get('montador_versao', 0)
     col_nome_treino, col_descartar = st.columns([3, 1])
     with col_nome_treino:
@@ -361,38 +493,125 @@ def render_editor_protocolo(email_vinculado, nome_sel, catalogo_exercicios, fech
         )
     with col_descartar:
         st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        if st.button('Descartar', key=f'descartar_montador_{email_vinculado}', use_container_width=True):
+        if st.button('Cancelar', key=f'descartar_montador_{email_vinculado}', use_container_width=True):
             apagar_montador_treino()
             st.rerun()
 
-    filtro_catalogo = st.text_input(
-        'Buscar na biblioteca', placeholder='Ex.: agachamento, costas, halter...',
-        key=f'filtro_catalogo_montador_{email_vinculado}'
-    ).strip().lower()
-    catalogo_visivel = catalogo_exercicios.copy()
-    if filtro_catalogo:
-        mascara_catalogo = catalogo_visivel.astype(str).apply(
-            lambda coluna: coluna.str.lower().str.contains(filtro_catalogo, na=False)
-        ).any(axis=1)
-        catalogo_visivel = catalogo_visivel[mascara_catalogo]
-    catalogo_opcoes = catalogo_visivel['exercicio'].tolist()
-    col_adicionar, col_series_novas, col_reps_novas, col_botao_adicionar = st.columns([2.3, .7, .7, .9])
-    with col_adicionar:
-        exercicio_para_adicionar = st.selectbox(
-            'Exercício', catalogo_opcoes or ['Nenhum exercício encontrado'],
-            key=f'adicionar_exercicio_montador_{email_vinculado}'
-        )
-    with col_series_novas:
-        series_novas = st.number_input('Séries', min_value=1, value=3, step=1, key=f'series_novas_{email_vinculado}')
-    with col_reps_novas:
-        reps_novas = st.number_input('Reps', min_value=1, value=10, step=1, key=f'reps_novas_{email_vinculado}')
-    with col_botao_adicionar:
-        st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        adicionar_exercicio = st.button('Adicionar', key=f'btn_adicionar_exercicio_{email_vinculado}', use_container_width=True)
+    chave_modo_novo = f'modo_novo_ex_{email_vinculado}'
+    modo_novo_ex = bool(st.session_state.get(chave_modo_novo, False))
+    catalogo_opcoes = catalogo_exercicios['exercicio'].tolist() if not catalogo_exercicios.empty else []
+
+    col_lbl_add, col_toggle_add = st.columns([2.6, 1.4])
+    with col_lbl_add:
+        st.caption('**Adicionar exercício**' if not modo_novo_ex else '**Cadastrar e adicionar exercício novo**')
+    with col_toggle_add:
+        rotulo_toggle = '📋 Da biblioteca' if modo_novo_ex else '➕ Exercício novo'
+        if st.button(rotulo_toggle, key=f'toggle_novo_ex_{email_vinculado}', use_container_width=True):
+            st.session_state[chave_modo_novo] = not modo_novo_ex
+            st.rerun()
+
+    adicionar_exercicio = False
+    adicionar_novo_exercicio = False
+    exercicio_para_adicionar = ''
+    novo_ex_nome = ''
+    novo_ex_video = ''
+    salvar_na_bib = True
+
+    if modo_novo_ex:
+        col_novo_nome, col_s_novo, col_r_novo = st.columns([2.4, .8, .8])
+        with col_novo_nome:
+            novo_ex_nome = st.text_input(
+                'Nome do exercício',
+                placeholder='Ex.: Supino inclinado articulado',
+                key=f'novo_ex_nome_{email_vinculado}_{versao_montador}'
+            )
+        with col_s_novo:
+            series_novas = st.number_input(
+                'Séries', min_value=1, value=3, step=1,
+                key=f'series_novo_ex_{email_vinculado}_{versao_montador}'
+            )
+        with col_r_novo:
+            reps_novas = st.number_input(
+                'Reps', min_value=1, value=10, step=1,
+                key=f'reps_novo_ex_{email_vinculado}_{versao_montador}'
+            )
+        col_vid_novo, col_bib_novo, col_btn_novo = st.columns([2.2, 1.2, 1.0])
+        with col_vid_novo:
+            novo_ex_video = st.text_input(
+                'Link do vídeo (opcional)',
+                key=f'novo_ex_video_{email_vinculado}_{versao_montador}'
+            )
+        with col_bib_novo:
+            st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
+            salvar_na_bib = st.checkbox(
+                'Salvar na biblioteca',
+                value=True,
+                key=f'salvar_bib_rapido_{email_vinculado}_{versao_montador}'
+            )
+        with col_btn_novo:
+            st.markdown("<div style='height:24px'></div>", unsafe_allow_html=True)
+            adicionar_novo_exercicio = st.button(
+                'Adicionar',
+                key=f'btn_add_novo_ex_{email_vinculado}',
+                use_container_width=True
+            )
+    else:
+        sugestoes = preparar_sugestoes_exercicios(df_treinos_todos, email_vinculado)
+        col_adicionar, col_series_novas, col_reps_novas, col_botao_adicionar = st.columns([2.3, .7, .7, .9])
+        with col_adicionar:
+            exercicio_para_adicionar = st.selectbox(
+                'Exercício (digite para buscar)',
+                catalogo_opcoes or ['Nenhum exercício na biblioteca'],
+                key=f'adicionar_exercicio_montador_{email_vinculado}'
+            )
+        key_series = f'series_novas_{email_vinculado}'
+        key_reps = f'reps_novas_{email_vinculado}'
+        key_ultimo_ex = f'ultimo_ex_montador_{email_vinculado}'
+        if st.session_state.get(key_ultimo_ex) != exercicio_para_adicionar:
+            st.session_state[key_ultimo_ex] = exercicio_para_adicionar
+            sug_s, sug_r = sugestoes.get(str(exercicio_para_adicionar).strip().lower(), (3, 10))
+            st.session_state[key_series] = sug_s
+            st.session_state[key_reps] = sug_r
+        if key_series not in st.session_state:
+            st.session_state[key_series] = 3
+        if key_reps not in st.session_state:
+            st.session_state[key_reps] = 10
+
+        with col_series_novas:
+            series_novas = st.number_input('Séries', min_value=1, step=1, key=key_series)
+        with col_reps_novas:
+            reps_novas = st.number_input('Reps', min_value=1, step=1, key=key_reps)
+        with col_botao_adicionar:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            adicionar_exercicio = st.button(
+                'Adicionar',
+                key=f'btn_adicionar_exercicio_{email_vinculado}',
+                use_container_width=True
+            )
+
+    linhas_base = normalizar_editor_treino(st.session_state.get('montador_linhas'))
+    colunas_visiveis = ['ordem', 'exercicio', 'series', 'reps', 'observacoes']
+    linhas_visiveis = linhas_base[colunas_visiveis].copy()
+
+    linhas_editadas = st.data_editor(
+        linhas_visiveis,
+        hide_index=True,
+        num_rows='dynamic',
+        use_container_width=True,
+        column_config={
+            'ordem': st.column_config.NumberColumn('Ordem', min_value=1, step=1, required=True, width='small'),
+            'exercicio': st.column_config.TextColumn('Exercício', required=True),
+            'series': st.column_config.NumberColumn('Séries', min_value=0, step=1, required=True, width='small'),
+            'reps': st.column_config.NumberColumn('Reps', min_value=0, step=1, required=True, width='small'),
+            'observacoes': st.column_config.TextColumn('Observações'),
+        },
+        key=f'tabela_montador_{email_vinculado}_{versao_montador}'
+    )
+    linhas_atuais = mesclar_edicao_tabela(linhas_editadas, linhas_base, catalogo_exercicios)
+
     if adicionar_exercicio and exercicio_para_adicionar in catalogo_opcoes:
-        registro_catalogo = catalogo_visivel[catalogo_visivel['exercicio'] == exercicio_para_adicionar].iloc[0]
-        linhas_editor = normalizar_editor_treino(st.session_state.get('montador_linhas'))
-        proxima_ordem = int(linhas_editor['ordem'].max()) + 1 if not linhas_editor.empty else 1
+        registro_catalogo = catalogo_exercicios[catalogo_exercicios['exercicio'] == exercicio_para_adicionar].iloc[0]
+        proxima_ordem = int(linhas_atuais['ordem'].max()) + 1 if not linhas_atuais.empty else 1
         nova_linha_editor = pd.DataFrame([{
             'ordem': proxima_ordem,
             'exercicio': exercicio_para_adicionar,
@@ -402,140 +621,70 @@ def render_editor_protocolo(email_vinculado, nome_sel, catalogo_exercicios, fech
             'video_url': str(registro_catalogo.get('video_url', '') or '')
         }])
         st.session_state.montador_treino_nome = nome_treino_editor.strip()
-        st.session_state.montador_linhas = pd.concat([linhas_editor, nova_linha_editor], ignore_index=True)
+        st.session_state.montador_linhas = pd.concat([linhas_atuais, nova_linha_editor], ignore_index=True)
         st.session_state.montador_versao = int(versao_montador) + 1
         st.rerun()
 
-    linhas_editor = normalizar_editor_treino(st.session_state.get('montador_linhas'))
-    total_series_editor = int(pd.to_numeric(linhas_editor['series'], errors='coerce').fillna(0).sum()) if not linhas_editor.empty else 0
-    total_reps_editor = int((pd.to_numeric(linhas_editor['series'], errors='coerce').fillna(0) * pd.to_numeric(linhas_editor['reps'], errors='coerce').fillna(0)).sum()) if not linhas_editor.empty else 0
-    st.caption(f'{len(linhas_editor)} exercício(s) · {total_series_editor} séries · {total_reps_editor} repetições planejadas')
-    with st.form(f'form_editor_treino_{email_vinculado}_{versao_montador}'):
-        linhas_editadas = st.data_editor(
-            linhas_editor,
-            hide_index=True,
-            num_rows='dynamic',
-            use_container_width=True,
-            column_config={
-                'ordem': st.column_config.NumberColumn('Ordem', min_value=1, step=1, required=True),
-                'exercicio': st.column_config.TextColumn('Exercício', required=True),
-                'series': st.column_config.NumberColumn('Séries', min_value=0, step=1, required=True),
-                'reps': st.column_config.NumberColumn('Reps', min_value=0, step=1, required=True),
-                'observacoes': st.column_config.TextColumn('Observações'),
-                'video_url': st.column_config.TextColumn('Vídeo')
-            },
-            key=f'tabela_montador_{email_vinculado}_{versao_montador}'
-        )
-        atualizar_editor = st.form_submit_button('Salvar alterações no rascunho', use_container_width=True)
-    if atualizar_editor:
-        st.session_state.montador_linhas = normalizar_editor_treino(linhas_editadas)
-        st.session_state.montador_treino_nome = nome_treino_editor.strip()
-        st.session_state.montador_versao = int(versao_montador) + 1
-        st.success('Rascunho atualizado. O aluno ainda não vê estas alterações.')
-        st.rerun()
-
-    linhas_para_remover = normalizar_editor_treino(st.session_state.get('montador_linhas'))
-    if not linhas_para_remover.empty:
-        col_remover_exercicio, col_botao_remover = st.columns([3, 1])
-        with col_remover_exercicio:
-            exercicio_remover = st.selectbox(
-                'Remover exercício do protocolo', linhas_para_remover['exercicio'].tolist(),
-                key=f'remover_exercicio_{email_vinculado}_{versao_montador}'
-            )
-        with col_botao_remover:
-            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            remover_exercicio = st.button(
-                'Remover', key=f'btn_remover_exercicio_{email_vinculado}', use_container_width=True
-            )
-        if remover_exercicio:
-            indice_remover = linhas_para_remover[
-                linhas_para_remover['exercicio'] == exercicio_remover
-            ].index[0]
-            linhas_restantes = linhas_para_remover.drop(index=indice_remover).reset_index(drop=True)
-            linhas_restantes['ordem'] = range(1, len(linhas_restantes) + 1)
+    if adicionar_novo_exercicio:
+        nome_novo_limpo = novo_ex_nome.strip()
+        if not nome_novo_limpo:
+            st.warning('Informe o nome do exercício antes de adicionar.')
+        else:
+            video_novo_limpo = novo_ex_video.strip()
+            if salvar_na_bib:
+                try:
+                    df_bib_salvar = garantir_aba_montador(
+                        'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS
+                    )
+                    chave_novo = nome_novo_limpo.lower()
+                    if not df_bib_salvar.empty:
+                        chaves_bib = df_bib_salvar['exercicio'].fillna('').astype(str).str.strip().str.lower()
+                        df_bib_salvar = df_bib_salvar[chaves_bib != chave_novo]
+                    nova_bib = pd.DataFrame([{
+                        'exercicio': nome_novo_limpo,
+                        'grupo_muscular': '',
+                        'equipamento': '',
+                        'video_url': video_novo_limpo,
+                        'instrucoes': ''
+                    }])
+                    conn.update(
+                        worksheet='biblioteca_exercicios',
+                        data=pd.concat([df_bib_salvar, nova_bib], ignore_index=True)
+                    )
+                    ler_planilha.clear()
+                except Exception as e:
+                    st.warning(f'Exercício adicionado ao treino, mas não salvo na biblioteca: {e}')
+            proxima_ordem = int(linhas_atuais['ordem'].max()) + 1 if not linhas_atuais.empty else 1
+            nova_linha_editor = pd.DataFrame([{
+                'ordem': proxima_ordem,
+                'exercicio': nome_novo_limpo,
+                'series': int(series_novas),
+                'reps': int(reps_novas),
+                'observacoes': '',
+                'video_url': video_novo_limpo
+            }])
             st.session_state.montador_treino_nome = nome_treino_editor.strip()
-            st.session_state.montador_linhas = linhas_restantes
+            st.session_state.montador_linhas = pd.concat([linhas_atuais, nova_linha_editor], ignore_index=True)
+            st.session_state[chave_modo_novo] = False
             st.session_state.montador_versao = int(versao_montador) + 1
             st.rerun()
 
-    linhas_para_video = normalizar_editor_treino(st.session_state.get('montador_linhas'))
-    if not linhas_para_video.empty:
-        with st.expander('Prévia e instruções de exercício', expanded=False):
-            opcoes_video = linhas_para_video['exercicio'].tolist()
-            exercicio_video = st.selectbox(
-                'Exercício para consultar', opcoes_video,
-                key=f'video_montador_{email_vinculado}_{versao_montador}'
-            )
-            linha_video = linhas_para_video[linhas_para_video['exercicio'] == exercicio_video].iloc[0]
-            instrucoes_video = str(linha_video.get('observacoes', '') or '').strip()
-            url_video = str(linha_video.get('video_url', '') or '').strip()
-            if instrucoes_video:
-                st.caption(instrucoes_video)
-            if url_video.startswith('http'):
-                embed_video = html.escape(url_video.split('?')[0].replace('/view', '/preview').replace('/edit', '/preview'), quote=True)
-                st.components.v1.html(
-                    f'<div style="position:relative;width:100%;padding-top:56.25%;overflow:hidden;border-radius:8px;background:#111;"><iframe src="{embed_video}" style="position:absolute;inset:0;width:100%;height:100%;border:0;" allowfullscreen></iframe></div>',
-                    height=260
-                )
-            elif not instrucoes_video:
-                st.caption('Este exercício ainda não possui instrução ou vídeo.')
+    total_series_editor = int(pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0).sum()) if not linhas_atuais.empty else 0
+    total_reps_editor = int((pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0) * pd.to_numeric(linhas_atuais['reps'], errors='coerce').fillna(0)).sum()) if not linhas_atuais.empty else 0
+    st.caption(
+        f'{len(linhas_atuais)} exercício(s) · {total_series_editor} séries · {total_reps_editor} reps · '
+        'Edite direto na tabela ou apague linhas pelo ícone de lixeira.'
+    )
 
-    st.divider()
-    col_modelo, col_publicar, col_arquivar, col_excluir = st.columns(4)
-    with col_modelo:
-        abrir_salvar_modelo = st.button(
-            'Salvar como modelo', key=f'abrir_modelo_{email_vinculado}', use_container_width=True
-        )
-    with col_publicar:
-        publicar_treino = st.button(
-            'Publicar para aluno', key=f'publicar_treino_{email_vinculado}', use_container_width=True,
-            type='primary'
-        )
-    with col_arquivar:
-        arquivar_treino = st.button(
-            'Arquivar treino atual', key=f'arquivar_treino_{email_vinculado}', use_container_width=True,
-            disabled=not bool(st.session_state.get('montador_treino_original'))
-        )
-    with col_excluir:
-        excluir_treino = st.button(
-            'Excluir definitivamente', key=f'excluir_treino_{email_vinculado}', use_container_width=True,
-            disabled=not bool(st.session_state.get('montador_treino_original'))
-        )
-
-    if abrir_salvar_modelo:
-        st.session_state.salvar_modelo_aberto = email_vinculado
-    if st.session_state.get('salvar_modelo_aberto') == email_vinculado:
-        with st.form(f'form_salvar_modelo_{email_vinculado}'):
-            nome_modelo_salvar = st.text_input('Nome do modelo', value=nome_treino_editor.strip())
-            confirmar_modelo = st.form_submit_button('Confirmar modelo', use_container_width=True)
-        if confirmar_modelo:
-            linhas_modelo = normalizar_editor_treino(st.session_state.get('montador_linhas'))
-            if not nome_modelo_salvar.strip() or linhas_modelo.empty:
-                st.warning('Informe um nome e inclua ao menos um exercício no modelo.')
-            else:
-                try:
-                    df_modelos_salvar = garantir_aba_montador('modelos_treino', COLUNAS_MODELOS_TREINO)
-                    chave_modelo = nome_modelo_salvar.strip().lower()
-                    if not df_modelos_salvar.empty:
-                        modelos_existentes = df_modelos_salvar['modelo_nome'].fillna('').astype(str).str.strip().str.lower()
-                        df_modelos_salvar = df_modelos_salvar[modelos_existentes != chave_modelo]
-                    linhas_modelo['modelo_nome'] = nome_modelo_salvar.strip()
-                    linhas_modelo['treino_nome'] = nome_treino_editor.strip() or nome_modelo_salvar.strip()
-                    linhas_modelo['criado_em'] = agora_brasilia().strftime('%d/%m/%Y %H:%M')
-                    linhas_modelo = dataframe_com_colunas(linhas_modelo, COLUNAS_MODELOS_TREINO)[COLUNAS_MODELOS_TREINO]
-                    conn.update(
-                        worksheet='modelos_treino',
-                        data=pd.concat([df_modelos_salvar, linhas_modelo], ignore_index=True)
-                    )
-                    ler_planilha.clear()
-                    st.session_state.salvar_modelo_aberto = None
-                    st.success(f'Modelo {nome_modelo_salvar.strip()} salvo com sucesso.')
-                    st.rerun()
-                except Exception as e:
-                    st.error(f'Não foi possível salvar o modelo: {e}')
+    publicar_treino = st.button(
+        '✅ Publicar treino para o aluno',
+        key=f'publicar_treino_{email_vinculado}',
+        use_container_width=True,
+        type='primary'
+    )
 
     if publicar_treino:
-        linhas_publicar = normalizar_editor_treino(st.session_state.get('montador_linhas'))
+        linhas_publicar = normalizar_editor_treino(linhas_atuais)
         nome_publicar = nome_treino_editor.strip()
         if not nome_publicar or nome_publicar.lower() == 'novo treino':
             st.warning('Dê um nome ao treino antes de publicar.')
@@ -602,87 +751,166 @@ def render_editor_protocolo(email_vinculado, nome_sel, catalogo_exercicios, fech
                 else:
                     st.error(f'Não foi possível publicar o protocolo: {e}')
 
-    if arquivar_treino:
-        st.session_state.confirmar_arquivamento_treino = email_vinculado
-    if st.session_state.get('confirmar_arquivamento_treino') == email_vinculado:
-        confirmar_arquivamento = st.checkbox(
-            'Confirmo o arquivamento deste treino ativo',
-            key=f'confirmar_arquivamento_treino_{email_vinculado}'
-        )
-        if st.button(
-            'Confirmar arquivamento',
-            key=f'btn_confirmar_arquivamento_{email_vinculado}',
-            disabled=not confirmar_arquivamento,
-            use_container_width=True
-        ):
-            try:
-                nome_arquivar = str(st.session_state.get('montador_treino_original', '')).strip()
-                df_arquivar = dataframe_com_colunas(
-                    ler_sem_cache('planilha_treinos'),
-                    ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+    tem_treino_ativo = bool(st.session_state.get('montador_treino_original'))
+    with st.expander('⚙️ Mais ações (vídeos, salvar modelo, arquivar, excluir)', expanded=False):
+        if not linhas_atuais.empty:
+            st.markdown('**Prévia e link de vídeo**')
+            opcoes_video = linhas_atuais['exercicio'].tolist()
+            exercicio_video = st.selectbox(
+                'Exercício', opcoes_video,
+                key=f'video_montador_{email_vinculado}_{versao_montador}'
+            )
+            linha_video = linhas_atuais[linhas_atuais['exercicio'] == exercicio_video].iloc[0]
+            instrucoes_video = str(linha_video.get('observacoes', '') or '').strip()
+            url_video = str(linha_video.get('video_url', '') or '').strip()
+            if instrucoes_video:
+                st.caption(instrucoes_video)
+            if url_video.startswith('http'):
+                embed_video = html.escape(url_video.split('?')[0].replace('/view', '/preview').replace('/edit', '/preview'), quote=True)
+                st.components.v1.html(
+                    f'<div style="position:relative;width:100%;padding-top:56.25%;overflow:hidden;border-radius:8px;background:#111;"><iframe src="{embed_video}" style="position:absolute;inset:0;width:100%;height:100%;border:0;" allowfullscreen></iframe></div>',
+                    height=240
                 )
-                df_arquivar['email_aluno'] = df_arquivar['email_aluno'].fillna('').astype(str).str.strip().str.lower()
-                mascara_arquivar = (
-                    (df_arquivar['email_aluno'] == email_vinculado) &
-                    (df_arquivar['treino_nome'].fillna('').astype(str).str.strip() == nome_arquivar)
+            col_vid_edit, col_vid_btn = st.columns([3, 1])
+            with col_vid_edit:
+                novo_link_video = st.text_input(
+                    'Link do vídeo neste treino',
+                    value=url_video,
+                    key=f'link_video_edit_{email_vinculado}_{exercicio_video}_{versao_montador}'
                 )
-                treino_ativo_arquivar = preparar_exercicios_editor(df_arquivar[mascara_arquivar])
-                if treino_ativo_arquivar.empty:
-                    st.warning('Este protocolo não está mais ativo para ser arquivado.')
-                else:
-                    df_historico_arquivar = garantir_aba_montador(
-                        'historico_protocolos', COLUNAS_HISTORICO_PROTOCOLOS
-                    )
-                    historico_arquivado, versao_arquivada = registrar_versao_protocolo(
-                        df_historico_arquivar,
-                        email_vinculado,
-                        nome_sel,
-                        nome_arquivar,
-                        treino_ativo_arquivar,
-                        'Arquivado'
-                    )
-                    # Primeiro confirma a cópia recuperável; só então remove o protocolo ativo.
-                    conn.update(worksheet='historico_protocolos', data=historico_arquivado)
-                    conn.update(worksheet='planilha_treinos', data=df_arquivar[~mascara_arquivar].copy())
-                    ler_planilha.clear()
-                    apagar_montador_treino()
-                    st.session_state.confirmar_arquivamento_treino = None
-                    st.session_state.montador_arquivado = (
-                        f'Treino {nome_arquivar} arquivado com sucesso como versão {versao_arquivada}.'
-                    )
+            with col_vid_btn:
+                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                if st.button('Atualizar vídeo', key=f'btn_upd_video_{email_vinculado}', use_container_width=True):
+                    atualizado = linhas_atuais.copy()
+                    atualizado.loc[atualizado['exercicio'] == exercicio_video, 'video_url'] = novo_link_video.strip()
+                    st.session_state.montador_treino_nome = nome_treino_editor.strip()
+                    st.session_state.montador_linhas = atualizado
+                    st.session_state.montador_versao = int(versao_montador) + 1
                     st.rerun()
-            except Exception as e:
-                if erro_quota_google(e):
-                    st.warning('O Google Sheets está temporariamente ocupado. Aguarde um minuto antes de arquivar novamente.')
-                else:
-                    st.error(f'Não foi possível arquivar o treino: {e}')
+            st.divider()
 
-    if excluir_treino:
-        st.session_state.confirmar_exclusao_treino = email_vinculado
-    if st.session_state.get('confirmar_exclusao_treino') == email_vinculado:
-        confirmar_exclusao = st.checkbox(
-            'Confirmo a exclusão deste protocolo ativo',
-            key=f'confirmar_exclusao_treino_{email_vinculado}'
-        )
-        if st.button('Confirmar exclusão', key=f'btn_confirmar_exclusao_{email_vinculado}', disabled=not confirmar_exclusao, use_container_width=True):
-            try:
-                nome_excluir = str(st.session_state.get('montador_treino_original', '')).strip()
-                df_excluir = dataframe_com_colunas(
-                    ler_sem_cache('planilha_treinos'), ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+        st.markdown('**Salvar como modelo reutilizável**')
+        col_mod_nome, col_mod_btn = st.columns([3, 1])
+        with col_mod_nome:
+            nome_modelo_salvar = st.text_input(
+                'Nome do modelo',
+                value=nome_treino_editor.strip(),
+                key=f'nome_modelo_salvar_{email_vinculado}_{versao_montador}'
+            )
+        with col_mod_btn:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            confirmar_modelo = st.button(
+                'Salvar modelo',
+                key=f'btn_confirmar_modelo_{email_vinculado}',
+                use_container_width=True
+            )
+        if confirmar_modelo:
+            linhas_modelo = normalizar_editor_treino(linhas_atuais)
+            if not nome_modelo_salvar.strip() or linhas_modelo.empty:
+                st.warning('Informe um nome e inclua ao menos um exercício no modelo.')
+            else:
+                try:
+                    df_modelos_salvar = garantir_aba_montador('modelos_treino', COLUNAS_MODELOS_TREINO)
+                    chave_modelo = nome_modelo_salvar.strip().lower()
+                    if not df_modelos_salvar.empty:
+                        modelos_existentes = df_modelos_salvar['modelo_nome'].fillna('').astype(str).str.strip().str.lower()
+                        df_modelos_salvar = df_modelos_salvar[modelos_existentes != chave_modelo]
+                    linhas_modelo['modelo_nome'] = nome_modelo_salvar.strip()
+                    linhas_modelo['treino_nome'] = nome_treino_editor.strip() or nome_modelo_salvar.strip()
+                    linhas_modelo['criado_em'] = agora_brasilia().strftime('%d/%m/%Y %H:%M')
+                    linhas_modelo = dataframe_com_colunas(linhas_modelo, COLUNAS_MODELOS_TREINO)[COLUNAS_MODELOS_TREINO]
+                    conn.update(
+                        worksheet='modelos_treino',
+                        data=pd.concat([df_modelos_salvar, linhas_modelo], ignore_index=True)
+                    )
+                    ler_planilha.clear()
+                    st.success(f'Modelo {nome_modelo_salvar.strip()} salvo com sucesso.')
+                except Exception as e:
+                    st.error(f'Não foi possível salvar o modelo: {e}')
+
+        if tem_treino_ativo:
+            st.divider()
+            col_arq, col_exc = st.columns(2)
+            with col_arq:
+                confirmar_arquivamento = st.checkbox(
+                    'Arquivar treino ativo (salva no histórico)',
+                    key=f'confirmar_arquivamento_treino_{email_vinculado}_{versao_montador}'
                 )
-                df_excluir['email_aluno'] = df_excluir['email_aluno'].fillna('').astype(str).str.strip().str.lower()
-                remover_excluir = (
-                    (df_excluir['email_aluno'] == email_vinculado) &
-                    (df_excluir['treino_nome'].fillna('').astype(str).str.strip() == nome_excluir)
+                if st.button(
+                    'Arquivar treino atual',
+                    key=f'btn_confirmar_arquivamento_{email_vinculado}',
+                    disabled=not confirmar_arquivamento,
+                    use_container_width=True
+                ):
+                    try:
+                        nome_arquivar = str(st.session_state.get('montador_treino_original', '')).strip()
+                        df_arquivar = dataframe_com_colunas(
+                            ler_sem_cache('planilha_treinos'),
+                            ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+                        )
+                        df_arquivar['email_aluno'] = df_arquivar['email_aluno'].fillna('').astype(str).str.strip().str.lower()
+                        mascara_arquivar = (
+                            (df_arquivar['email_aluno'] == email_vinculado) &
+                            (df_arquivar['treino_nome'].fillna('').astype(str).str.strip() == nome_arquivar)
+                        )
+                        treino_ativo_arquivar = preparar_exercicios_editor(df_arquivar[mascara_arquivar])
+                        if treino_ativo_arquivar.empty:
+                            st.warning('Este protocolo não está mais ativo para ser arquivado.')
+                        else:
+                            df_historico_arquivar = garantir_aba_montador(
+                                'historico_protocolos', COLUNAS_HISTORICO_PROTOCOLOS
+                            )
+                            historico_arquivado, versao_arquivada = registrar_versao_protocolo(
+                                df_historico_arquivar,
+                                email_vinculado,
+                                nome_sel,
+                                nome_arquivar,
+                                treino_ativo_arquivar,
+                                'Arquivado'
+                            )
+                            # Primeiro confirma a cópia recuperável; só então remove o protocolo ativo.
+                            conn.update(worksheet='historico_protocolos', data=historico_arquivado)
+                            conn.update(worksheet='planilha_treinos', data=df_arquivar[~mascara_arquivar].copy())
+                            ler_planilha.clear()
+                            apagar_montador_treino()
+                            st.session_state.montador_arquivado = (
+                                f'Treino {nome_arquivar} arquivado com sucesso como versão {versao_arquivada}.'
+                            )
+                            st.rerun()
+                    except Exception as e:
+                        if erro_quota_google(e):
+                            st.warning('O Google Sheets está temporariamente ocupado. Aguarde um minuto antes de arquivar novamente.')
+                        else:
+                            st.error(f'Não foi possível arquivar o treino: {e}')
+
+            with col_exc:
+                confirmar_exclusao = st.checkbox(
+                    'Excluir definitivamente este treino',
+                    key=f'confirmar_exclusao_treino_{email_vinculado}_{versao_montador}'
                 )
-                conn.update(worksheet='planilha_treinos', data=df_excluir[~remover_excluir].copy())
-                ler_planilha.clear()
-                apagar_montador_treino()
-                st.session_state.confirmar_exclusao_treino = None
-                st.session_state.montador_excluido = f'Protocolo {nome_excluir} excluído.'
-                st.rerun()
-            except Exception as e:
-                st.error(f'Não foi possível excluir o protocolo: {e}')
+                if st.button(
+                    'Excluir definitivamente',
+                    key=f'btn_confirmar_exclusao_{email_vinculado}',
+                    disabled=not confirmar_exclusao,
+                    use_container_width=True
+                ):
+                    try:
+                        nome_excluir = str(st.session_state.get('montador_treino_original', '')).strip()
+                        df_excluir = dataframe_com_colunas(
+                            ler_sem_cache('planilha_treinos'), ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+                        )
+                        df_excluir['email_aluno'] = df_excluir['email_aluno'].fillna('').astype(str).str.strip().str.lower()
+                        remover_excluir = (
+                            (df_excluir['email_aluno'] == email_vinculado) &
+                            (df_excluir['treino_nome'].fillna('').astype(str).str.strip() == nome_excluir)
+                        )
+                        conn.update(worksheet='planilha_treinos', data=df_excluir[~remover_excluir].copy())
+                        ler_planilha.clear()
+                        apagar_montador_treino()
+                        st.session_state.montador_excluido = f'Protocolo {nome_excluir} excluído.'
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f'Não foi possível excluir o protocolo: {e}')
 
 
 def render_aba_modelos_treino(df_modelos_montador, email_vinculado, permitir_carregar=False):
@@ -845,7 +1073,7 @@ def render_montador_treinos(df_alunos_coach):
     # ==========================================================
     st.divider()
     st.markdown(f"<p class='builder-section-label'>2. PLANEJE O PROTOCOLO DE {html.escape(str(nome_sel).upper())}</p>", unsafe_allow_html=True)
-    st.caption("As alterações ficam em rascunho até você publicar para o aluno.")
+    st.caption("Edite direto na tabela e clique em publicar quando estiver pronto.")
 
     try:
         df_treinos_montador = dataframe_com_colunas(
@@ -868,8 +1096,8 @@ def render_montador_treinos(df_alunos_coach):
             df_treinos_montador, df_biblioteca_montador
         )
 
-        aba_biblioteca, aba_montar, aba_modelos, aba_historico = st.tabs([
-            'Biblioteca', 'Montar protocolo', 'Modelos', 'Histórico'
+        aba_biblioteca, aba_montar, aba_modelos, aba_copiar, aba_historico = st.tabs([
+            'Biblioteca', 'Montar protocolo', 'Modelos', 'Copiar de aluno', 'Histórico'
         ])
 
         with aba_biblioteca:
@@ -925,18 +1153,22 @@ def render_montador_treinos(df_alunos_coach):
 
             montador_aberto = st.session_state.get('montador_email') == email_vinculado
             if not montador_aberto:
-                st.info('Escolha uma origem e toque em Carregar no montador.')
+                st.info('Escolha uma origem e toque em Abrir no montador.')
             else:
                 st.divider()
                 render_editor_protocolo(
                     email_vinculado,
                     nome_sel,
                     catalogo_exercicios,
+                    df_treinos_todos=df_treinos_montador,
                     fechar_ao_publicar=False
                 )
 
         with aba_modelos:
-            render_aba_modelos_treino(df_modelos_montador, email_vinculado, permitir_carregar=False)
+            render_aba_modelos_treino(df_modelos_montador, email_vinculado, permitir_carregar=True)
+
+        with aba_copiar:
+            render_aba_copiar_de_aluno(df_treinos_montador, df_alunos_coach, email_vinculado)
 
         with aba_historico:
             render_aba_historico_protocolos(df_historico_protocolos, email_vinculado)
@@ -2647,18 +2879,33 @@ else:
                                 hide_index=True,
                                 use_container_width=True
                             )
-                            if st.button(
-                                "✏️ Editar treino",
-                                key=f"editar_protocolo_inline_{email_vinculado}_{idx_treino}",
-                                use_container_width=True
-                            ):
-                                iniciar_montador_treino(
-                                    email_vinculado,
-                                    nome_treino_limpo,
-                                    preparar_exercicios_editor(df_treino),
-                                    "protocolo"
-                                )
-                                st.rerun()
+                            col_ed_treino, col_dup_treino = st.columns(2)
+                            with col_ed_treino:
+                                if st.button(
+                                    "✏️ Editar treino",
+                                    key=f"editar_protocolo_inline_{email_vinculado}_{idx_treino}",
+                                    use_container_width=True
+                                ):
+                                    iniciar_montador_treino(
+                                        email_vinculado,
+                                        nome_treino_limpo,
+                                        preparar_exercicios_editor(df_treino),
+                                        "protocolo"
+                                    )
+                                    st.rerun()
+                            with col_dup_treino:
+                                if st.button(
+                                    "📋 Duplicar",
+                                    key=f"duplicar_protocolo_inline_{email_vinculado}_{idx_treino}",
+                                    use_container_width=True
+                                ):
+                                    iniciar_montador_treino(
+                                        email_vinculado,
+                                        f"{nome_treino_limpo} (cópia)",
+                                        preparar_exercicios_editor(df_treino),
+                                        "novo"
+                                    )
+                                    st.rerun()
 
                 chave_extras = f"protocolo_extras_{email_vinculado}"
                 col_novo_treino, col_extras_treino = st.columns(2)
@@ -2677,7 +2924,7 @@ else:
                         st.rerun()
                 with col_extras_treino:
                     extras_abertos = bool(st.session_state.get(chave_extras, False))
-                    rotulo_extras = "Fechar modelos e histórico" if extras_abertos else "📚 Modelos, biblioteca e histórico"
+                    rotulo_extras = "Fechar modelos e opções" if extras_abertos else "📚 Modelos, copiar ou histórico"
                     if st.button(
                         rotulo_extras,
                         key=f"btn_extras_inline_{email_vinculado}",
@@ -2697,11 +2944,13 @@ else:
                     df_historico_inline = ler_aba_opcional(
                         'historico_protocolos', COLUNAS_HISTORICO_PROTOCOLOS
                     )
-                    aba_mod_inline, aba_hist_inline, aba_bib_inline = st.tabs([
-                        'Modelos', 'Histórico', 'Biblioteca'
+                    aba_mod_inline, aba_cop_inline, aba_hist_inline, aba_bib_inline = st.tabs([
+                        'Modelos', 'Copiar de aluno', 'Histórico', 'Biblioteca'
                     ])
                     with aba_mod_inline:
                         render_aba_modelos_treino(df_modelos_inline, email_vinculado, permitir_carregar=True)
+                    with aba_cop_inline:
+                        render_aba_copiar_de_aluno(df_treinos_todos, df_alunos_coach, email_vinculado)
                     with aba_hist_inline:
                         render_aba_historico_protocolos(df_historico_inline, email_vinculado)
                     with aba_bib_inline:
@@ -2718,11 +2967,12 @@ else:
                     treino_em_edicao = str(st.session_state.get('montador_treino_nome', '') or 'Novo treino').strip()
                     st.divider()
                     st.markdown(f"#### ✏️ Editando protocolo: {html.escape(treino_em_edicao)}")
-                    st.caption("As alterações ficam em rascunho até você publicar para o aluno.")
+                    st.caption("Edite direto na tabela e clique em publicar quando estiver pronto.")
                     render_editor_protocolo(
                         email_vinculado,
                         nome_sel,
                         catalogo_inline,
+                        df_treinos_todos=df_treinos_todos,
                         fechar_ao_publicar=True
                     )
             except Exception as e:
