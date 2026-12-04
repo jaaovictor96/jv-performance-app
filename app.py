@@ -1535,6 +1535,56 @@ def carregar_pagamentos_seguro() -> pd.DataFrame:
     except:
         return pd.DataFrame(columns=["email_aluno", "valor", "vencimento", "status", "data_pagamento", "chave_pix"])
 
+
+def carregar_checkins_seguro() -> pd.DataFrame:
+    colunas_padrao = [
+        "data", "email", "peso", "adesao_semana", "intensidade_treinos",
+        "sono_medio_horas", "recuperacao_pos_treino", "estresse_rotina",
+        "nivel_dor", "dor_desconforto", "performance_semana", "feedback"
+    ]
+    try:
+        df = ler_sem_cache("checkins")
+        return df if df is not None and not df.empty else pd.DataFrame(columns=colunas_padrao)
+    except Exception:
+        return pd.DataFrame(columns=colunas_padrao)
+
+
+def status_checkin_semanal(email_aluno: str, df_checkins: pd.DataFrame, referencia=None) -> dict:
+    hoje = referencia or agora_brasilia().date()
+    inicio_semana = hoje - timedelta(days=hoje.weekday())
+    email_norm = str(email_aluno or "").strip().lower()
+    feito_na_semana = False
+    ultimo_checkin = None
+
+    if df_checkins is not None and not df_checkins.empty and {"email", "data"}.issubset(df_checkins.columns):
+        df_c = df_checkins.copy()
+        df_c["email_norm"] = df_c["email"].fillna("").astype(str).str.strip().str.lower()
+        df_c = df_c[df_c["email_norm"] == email_norm]
+        if not df_c.empty:
+            datas = parse_data_br(df_c["data"]).dropna().dt.date
+            if not datas.empty:
+                ultimo_checkin = datas.max()
+                feito_na_semana = bool((datas >= inicio_semana).any())
+
+    em_janela_cobranca = hoje.weekday() >= 4  # Sexta (4), Sábado (5), Domingo (6)
+    pendente_aviso = (not feito_na_semana) and em_janela_cobranca
+
+    if feito_na_semana:
+        rotulo_coach = "🟢 Em dia"
+    elif em_janela_cobranca:
+        rotulo_coach = "🟡 Pendente"
+    else:
+        rotulo_coach = "⚪ Aguardando sexta"
+
+    return {
+        "feito_na_semana": feito_na_semana,
+        "em_janela_cobranca": em_janela_cobranca,
+        "pendente_aviso": pendente_aviso,
+        "ultimo_checkin": ultimo_checkin,
+        "rotulo_coach": rotulo_coach,
+        "eh_sexta": hoje.weekday() == 4,
+    }
+
 def _formatar_numero_br(valor, casas=1):
     try:
         return f"{float(valor):.{casas}f}".replace(".", ",")
@@ -1613,8 +1663,8 @@ def gerar_feedback_mensal(nome_aluno, periodo_ref, df_treinos_mes, df_checkins_m
 
     if df_checkins_mes.empty:
         paragrafos.append(
-            "Não houve check-in no mês. Para tornar a próxima análise mais completa, registre peso e percepção de sono, "
-            "fome, recuperação e desempenho nas datas combinadas."
+            "Não houve check-in no mês. Para tornar a próxima análise mais completa, registre peso, "
+            "adesão, intensidade, sono, recuperação e desempenho nas datas combinadas."
         )
     else:
         qtd_checkins = len(df_checkins_mes)
@@ -2560,7 +2610,8 @@ else:
             # Sem aluno selecionado, o coach vê o panorama de toda a carteira.
             if nome_aluno_sidebar == 'Nenhum aluno selecionado':
                 # ---- CONTROLE GERAL DE TREINOS ----
-                hoje = datetime.now().date()
+                hoje = agora_brasilia().date()
+                df_checkins_resumo = carregar_checkins_seguro()
                 registros_validos = pd.DataFrame()
                 if not df_coach.empty and 'email_aluno' in df_coach.columns and 'data' in df_coach.columns:
                     registros_validos = df_coach.copy()
@@ -2608,11 +2659,13 @@ else:
                     else:
                         situacao = f'🔴 {dias_sem} dias sem treinar'
                         ordem_situacao = 3
+                    info_ci = status_checkin_semanal(email_aluno, df_checkins_resumo, hoje)
                     linhas_controle.append({
                         'Aluno': nome_aluno,
                         'Último treino': ultima_data.strftime('%d/%m/%Y') if ultima_data else '-',
                         'Situação': situacao,
                         'Meta semanal': frequencia_semana,
+                        'Check-in': info_ci['rotulo_coach'],
                         '_dias_ordem': dias_sem if dias_sem is not None else 9999,
                         '_ordem': ordem_situacao
                     })
@@ -2991,19 +3044,37 @@ else:
                     df_ci = df_ci.dropna(subset=['data'])
                     df_f = df_ci[df_ci['email'] == email_vinculado].sort_values('data')
                     if not df_f.empty:
-                        st.dataframe(df_f.sort_values('data', ascending=False),
+                        colunas_principais_ci = [
+                            "data", "peso", "adesao_semana", "intensidade_treinos",
+                            "sono_medio_horas", "recuperacao_pos_treino", "estresse_rotina",
+                            "nivel_dor", "dor_desconforto", "performance_semana", "feedback"
+                        ]
+                        colunas_exibir_ci = [c for c in colunas_principais_ci if c in df_f.columns]
+                        for col_legado in ("periodo_cansaco", "horario_maior_fome"):
+                            if col_legado in df_f.columns:
+                                vals = df_f[col_legado].dropna().astype(str).str.strip()
+                                if (vals != "").any() and (vals.str.lower() != "nan").any():
+                                    colunas_exibir_ci.append(col_legado)
+                        st.dataframe(
+                            df_f.sort_values('data', ascending=False)[colunas_exibir_ci],
                             column_config={
                                 "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                "email": None,
                                 "peso": st.column_config.NumberColumn("Peso (kg)", format="%.1f"),
-                                "sono_medio_horas": st.column_config.NumberColumn("Sono médio (h)", format="%.1f"),
+                                "adesao_semana": "Adesão",
+                                "intensidade_treinos": "Intensidade",
+                                "sono_medio_horas": st.column_config.NumberColumn("Sono (h)", format="%.1f"),
+                                "recuperacao_pos_treino": "Recuperação",
+                                "estresse_rotina": "Estresse",
+                                "nivel_dor": "Nível de dor",
+                                "dor_desconforto": "Local da dor",
+                                "performance_semana": st.column_config.NumberColumn("Nota (0-10)"),
+                                "feedback": "Resumo da semana",
                                 "periodo_cansaco": "Maior cansaço",
                                 "horario_maior_fome": "Horário de maior fome",
-                                "recuperacao_pos_treino": "Recuperação",
-                                "dor_desconforto": "Dor ou desconforto",
-                                "performance_semana": st.column_config.NumberColumn("Performance (0-10)"),
-                                "feedback": "Observações adicionais"
-                            }, hide_index=True, use_container_width=True)
+                            },
+                            hide_index=True,
+                            use_container_width=True
+                        )
                     else:
                         st.info(f"Nenhum check-in para {nome_sel}.")
                 else:
@@ -3298,9 +3369,32 @@ else:
         except Exception:
             pass
 
+        # ---- ALERTA IN-APP: LEMBRETE SEMANAL DE CHECK-IN (SEXTA A DOMINGO) ----
+        df_checkins_aluno = carregar_checkins_seguro()
+        info_checkin_aluno = status_checkin_semanal(st.session_state.email, df_checkins_aluno)
+
         # ---- ABAS: TREINO | CHECK-IN ----
         if st.session_state.aba_ativa not in ('treino', 'checkin'):
             st.session_state.aba_ativa = 'treino'
+
+        if info_checkin_aluno['pendente_aviso'] and st.session_state.aba_ativa != 'checkin':
+            texto_lembrete = (
+                "Hoje é sexta-feira! Atualize seu check-in semanal e conte como foi sua semana de treinos."
+                if info_checkin_aluno['eh_sexta']
+                else "Seu check-in desta semana ainda está pendente. Leva cerca de 30 segundos para responder."
+            )
+            st.markdown(f"""
+                <div class='coach-alert'>
+                    <div class='coach-alert-header'>
+                        <span class='coach-alert-label'>📝 Check-in da Semana</span>
+                        <span class='coach-alert-dot'></span>
+                    </div>
+                    <div class='coach-alert-texto'>{html.escape(texto_lembrete)}</div>
+                </div>
+            """, unsafe_allow_html=True)
+            if st.button("📝 Fazer meu check-in agora", key="btn_atalho_checkin_semanal", use_container_width=True):
+                st.session_state.aba_ativa = 'checkin'
+                st.rerun()
 
         col_t, col_c = st.columns(2)
         with col_t:
@@ -3312,8 +3406,9 @@ else:
             st.markdown('</div>', unsafe_allow_html=True)
         with col_c:
             is_checkin = st.session_state.aba_ativa == 'checkin'
+            rotulo_tab_checkin = "📝 Check-in • Pendente" if info_checkin_aluno['pendente_aviso'] else "📝 Check-in"
             st.markdown(f'<div class="{"btn-primary" if is_checkin else ""}">', unsafe_allow_html=True)
-            if st.button("📝 Check-in", key="tab_checkin", use_container_width=True):
+            if st.button(rotulo_tab_checkin, key="tab_checkin", use_container_width=True):
                 st.session_state.aba_ativa = 'checkin'
                 st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
@@ -3329,18 +3424,26 @@ else:
                 "<span style='color:#F9C03D;'>CHECK-IN</span></h2>",
                 unsafe_allow_html=True
             )
+            if st.session_state.pop('checkin_enviado_sucesso', False):
+                st.success("Check-in da semana enviado para o coach! Obrigado pelo feedback.")
+                st.toast("Check-in enviado!", icon="✅")
+            elif info_checkin_aluno['feito_na_semana']:
+                st.caption("✅ Check-in desta semana já enviado. Se precisar complementar algo, você pode enviar um novo registro abaixo.")
+            elif info_checkin_aluno['pendente_aviso']:
+                st.info("📅 Hora do check-in semanal! Responda como foi sua semana para o seu coach ajustar os próximos treinos.")
+
             with st.form("form_checkin_main", clear_on_submit=True):
-                st.markdown("##### Relatório de Evolução")
+                st.markdown("##### Relatório Semanal de Evolução")
                 ultimo_peso = 0.0
                 try:
-                    df_ci_peso = ler_sem_cache("checkins")
-                    if not df_ci_peso.empty:
+                    if not df_checkins_aluno.empty and 'email' in df_checkins_aluno.columns:
+                        df_ci_peso = df_checkins_aluno.copy()
                         df_ci_peso['email'] = df_ci_peso['email'].astype(str).str.strip().str.lower()
                         meus_checkins = df_ci_peso[df_ci_peso['email'] == st.session_state.email.lower()].copy()
                         if not meus_checkins.empty:
                             meus_checkins['data_dt'] = parse_data_br(meus_checkins['data'])
                             meus_checkins = meus_checkins.sort_values('data_dt')
-                            ultimo_peso = float(meus_checkins.iloc[-1].get('peso', 0) or 0)
+                            ultimo_peso = float(pd.to_numeric(meus_checkins.iloc[-1].get('peso', 0), errors='coerce') or 0)
                 except Exception:
                     ultimo_peso = 0.0
 
@@ -3349,33 +3452,41 @@ else:
                     "Peso atual (kg)", min_value=0.0, value=float(ultimo_peso),
                     step=0.1, key=peso_checkin_key
                 )
+                adesao_semana = st.selectbox(
+                    "Como foi sua frequência e adesão ao plano na semana?",
+                    ["100% dentro do planejado", "Faltei 1 treino ou saí um pouco", "Semana difícil, treinei pouco"]
+                )
+                intensidade_treinos = st.selectbox(
+                    "Como você sentiu a intensidade dos treinos?",
+                    ["Leves (dava para fazer mais)", "Na medida certa", "Pesados / exaustivos"]
+                )
                 sono_medio = st.number_input(
-                    "Tempo médio de sono diário (horas)",
+                    "Média de sono por noite (horas)",
                     min_value=0.0, max_value=24.0, value=7.0, step=0.5
                 )
-                periodo_cansaco = st.selectbox(
-                    "Em qual período você se sente mais cansado?",
-                    ["Manhã", "Tarde", "Noite", "Não percebo um período específico"]
-                )
-                horario_fome = st.selectbox(
-                    "Em qual horário você sente mais fome?",
-                    ["Ao acordar", "Durante a manhã", "No almoço", "Durante a tarde", "À noite", "Na madrugada"]
-                )
                 recuperacao = st.selectbox(
-                    "Como está sua recuperação após os treinos?",
-                    ["Muito boa", "Boa", "Regular", "Ruim", "Muito ruim"]
+                    "Como acordou e se recuperou após os treinos?",
+                    ["Ótima", "Boa", "Regular", "Cansado"]
                 )
-                dor_desconforto = st.text_area(
-                    "Está sentindo alguma dor ou desconforto?",
-                    placeholder="Informe a região e quando sente. Caso não tenha, escreva 'Não'."
+                estresse_rotina = st.selectbox(
+                    "Nível de estresse / cansaço na rotina fora do treino",
+                    ["Baixo", "Moderado", "Alto"]
+                )
+                nivel_dor = st.selectbox(
+                    "Sentiu alguma dor ou desconforto articular?",
+                    ["Nenhuma dor", "Incômodo leve", "Dor que atrapalhou o treino"]
+                )
+                dor_desconforto = st.text_input(
+                    "Se sentiu dor, onde e em qual exercício? (opcional)",
+                    placeholder="Ex.: ombro direito no supino (deixe em branco se estiver sem dores)"
                 )
                 performance_semana = st.slider(
-                    "Nota para sua performance nesta semana",
+                    "Nota geral para sua semana (0 a 10)",
                     min_value=0, max_value=10, value=7
                 )
                 observacoes_checkin = st.text_area(
-                    "Observações adicionais (opcional)",
-                    placeholder="Algo importante sobre alimentação, rotina ou treino?"
+                    "Resumo da semana: o que funcionou bem, onde travou ou o que gostaria de ajustar?",
+                    placeholder="Conte rapidamente como foi sua semana, energia ou exercícios que sentiu dificuldade..."
                 )
 
                 if st.form_submit_button("ENVIAR PARA O COACH", use_container_width=True):
@@ -3384,20 +3495,27 @@ else:
                             df_ci = ler_sem_cache("checkins")
                         except Exception:
                             df_ci = pd.DataFrame()
+                        detalhe_dor = dor_desconforto.strip()
+                        if nivel_dor == "Nenhuma dor" and not detalhe_dor:
+                            detalhe_dor = "Sem dores"
                         novo = pd.DataFrame([{
                             "data": agora_brasilia().strftime("%d/%m/%Y"),
                             "email": st.session_state.email,
                             "peso": peso_atual,
+                            "adesao_semana": adesao_semana,
+                            "intensidade_treinos": intensidade_treinos,
                             "sono_medio_horas": sono_medio,
-                            "periodo_cansaco": periodo_cansaco,
-                            "horario_maior_fome": horario_fome,
                             "recuperacao_pos_treino": recuperacao,
-                            "dor_desconforto": dor_desconforto,
+                            "estresse_rotina": estresse_rotina,
+                            "nivel_dor": nivel_dor,
+                            "dor_desconforto": detalhe_dor,
                             "performance_semana": performance_semana,
-                            "feedback": observacoes_checkin,
+                            "feedback": observacoes_checkin.strip(),
                         }])
                         conn.update(worksheet="checkins", data=pd.concat([df_ci, novo], ignore_index=True))
-                        st.success("Check-in enviado!")
+                        ler_planilha.clear()
+                        st.session_state.checkin_enviado_sucesso = True
+                        st.rerun()
                     except Exception as e:
                         st.error(f"Erro: {e}")
 
