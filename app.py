@@ -55,7 +55,7 @@ def limpar_login_persistente():
 defaults = {
     'logado': False, 'email': '', 'saindo': False,
     'ex_index': 0, 'cargas_sessao': {}, 'reps_sessao': {},
-    'exercicios_concluidos': [], 'ultimo_salvamento_treino': '',
+    'series_concluidas': {}, 'exercicios_concluidos': [], 'ultimo_salvamento_treino': '',
     'rascunho_servidor_ok': None, 'treino_finalizado': False,
     'notas_sessao': '', 'aba_ativa': 'treino',
     'treino_ativo': None, 'treino_estado_carregado': '',
@@ -2296,7 +2296,7 @@ st.markdown(f"""
     }}
 
     .series-entry-title {{ color:#F9C03D; font-family:'Inter',sans-serif; font-size:10px; font-weight:800; letter-spacing:1.5px; margin:18px 0 8px; }}
-    .series-entry-head {{ display:grid; grid-template-columns:.34fr 1fr 1fr; gap:8px; color:#777; font-family:'Inter',sans-serif; font-size:9px; font-weight:700; letter-spacing:1px; margin:0 0 4px; text-align:center; }}
+    .series-entry-head {{ display:grid; grid-template-columns:.32fr 1fr .9fr .36fr; gap:8px; color:#777; font-family:'Inter',sans-serif; font-size:9px; font-weight:700; letter-spacing:1px; margin:0 0 4px; text-align:center; }}
     .series-number {{ min-height:40px; display:flex; align-items:center; justify-content:center; color:#F9C03D; font-family:'Space Grotesk',sans-serif; font-size:14px; font-weight:900; background:rgba(249,192,61,.09); border:1px solid rgba(249,192,61,.18); border-radius:6px; }}
 
     .carga-display {{ text-align: center; margin: 16px 0 12px; animation: fadeSlideUp 0.3s ease both; }}
@@ -3820,12 +3820,53 @@ else:
                         st.session_state.treino_ativo = treino_rascunho
                         treino_ativo_atual = treino_rascunho
 
-                    treino_para_index = treino_ativo_atual or treino_rascunho
+                    sugestao_treino = None
+                    aviso_sugestao = ""
+                    if (
+                        not treino_ativo_atual
+                        and not treino_rascunho
+                        and not historico_geral.empty
+                        and {'data', 'treino'}.issubset(historico_geral.columns)
+                    ):
+                        hist_seq = historico_geral.copy()
+                        hist_seq['_data_seq'] = parse_data_br(hist_seq['data'])
+                        hist_seq = hist_seq.dropna(subset=['_data_seq']).sort_values('_data_seq')
+                        if not hist_seq.empty:
+                            ultimo_reg = hist_seq.iloc[-1]
+                            ultimo_treino_nome = str(ultimo_reg.get('treino', '')).strip()
+                            dias_ult = (agora_brasilia().date() - ultimo_reg['_data_seq'].date()).days
+                            tempo_txt = "hoje" if dias_ult == 0 else ("ontem" if dias_ult == 1 else f"há {dias_ult} dias")
+                            lista_treinos = list(treinos_disponiveis)
+                            if ultimo_treino_nome in lista_treinos:
+                                idx_ult = lista_treinos.index(ultimo_treino_nome)
+                                sugestao_treino = lista_treinos[(idx_ult + 1) % len(lista_treinos)]
+                                aviso_sugestao = (
+                                    f"💡 Último treino: **{ultimo_treino_nome}** ({tempo_txt}) "
+                                    f"→ Sugestão para hoje: **{sugestao_treino}**"
+                                )
+
+                    if aviso_sugestao:
+                        st.caption(aviso_sugestao)
+
+                    treino_para_index = treino_ativo_atual or treino_rascunho or sugestao_treino
                     indice_treino_padrao = (
                         list(treinos_disponiveis).index(treino_para_index)
                         if treino_para_index in treinos_disponiveis else 0
                     )
                     selecao_treino = st.selectbox("Selecione o treino:", treinos_disponiveis, index=indice_treino_padrao)
+
+                    def limpar_widgets_treino_sessao():
+                        for chave_temporaria in list(st.session_state.keys()):
+                            if chave_temporaria.startswith(("carga_serie_", "reps_serie_", "serie_ok_")):
+                                del st.session_state[chave_temporaria]
+                        st.session_state.ex_index = 0
+                        st.session_state.cargas_sessao = {}
+                        st.session_state.reps_sessao = {}
+                        st.session_state.series_concluidas = {}
+                        st.session_state.exercicios_concluidos = []
+                        st.session_state.ultimo_salvamento_treino = ''
+                        st.session_state.treino_finalizado = False
+                        st.session_state.notas_sessao = ""
 
                     if not treino_ativo_atual:
                         exercicios_preview = meus_treinos[
@@ -3871,15 +3912,9 @@ else:
 
                         st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
                         if st.button("Iniciar treino", key="btn_iniciar_treino", use_container_width=True):
+                            limpar_widgets_treino_sessao()
                             st.session_state.treino_ativo = selecao_treino
                             st.session_state.treino_estado_carregado = ''
-                            st.session_state.ex_index = 0
-                            st.session_state.cargas_sessao = {}
-                            st.session_state.reps_sessao = {}
-                            st.session_state.exercicios_concluidos = []
-                            st.session_state.ultimo_salvamento_treino = ''
-                            st.session_state.treino_finalizado = False
-                            st.session_state.notas_sessao = ""
                             st.rerun()
                         st.markdown('</div>', unsafe_allow_html=True)
                         st.stop()
@@ -3895,15 +3930,9 @@ else:
                     total_ex = len(exercicios_df)
 
                     if st.session_state.treino_estado_carregado != str(selecao_treino):
+                        limpar_widgets_treino_sessao()
                         st.session_state.treino_ativo = selecao_treino
                         st.session_state.treino_estado_carregado = str(selecao_treino)
-                        st.session_state.ex_index = 0
-                        st.session_state.cargas_sessao = {}
-                        st.session_state.reps_sessao = {}
-                        st.session_state.exercicios_concluidos = []
-                        st.session_state.ultimo_salvamento_treino = ''
-                        st.session_state.treino_finalizado = False
-                        st.session_state.notas_sessao = ""
                         if rascunho_salvo and treino_rascunho == str(selecao_treino):
                             st.session_state.ex_index = max(0, min(int(rascunho_salvo.get('indice', 0)), total_ex - 1))
                             st.session_state.notas_sessao = str(rascunho_salvo.get('notas', ''))
@@ -3928,6 +3957,9 @@ else:
                                         st.session_state.cargas_sessao[f"carga_{idx}_serie_{numero_serie}"] = float(cargas_salvas[chave_serie])
                                     if chave_serie in reps_salvas:
                                         st.session_state.reps_sessao[f"reps_{idx}_serie_{numero_serie}"] = int(reps_salvas[chave_serie])
+                                    chave_ok = f"{nome_chave}::ok_{numero_serie}"
+                                    if chave_ok in reps_salvas:
+                                        st.session_state.series_concluidas[f"ok_{idx}_serie_{numero_serie}"] = bool(int(reps_salvas[chave_ok]) == 1)
 
                     if rascunho_salvo and treino_rascunho == str(selecao_treino):
                         st.info(
@@ -3944,18 +3976,9 @@ else:
                         # Remove rascunhos local e remoto antes de liberar outro protocolo.
                         limpar_rascunho_treino(st.session_state.email, limpar_servidor=True)
                         ler_planilha.clear()
-                        for chave_temporaria in list(st.session_state.keys()):
-                            if chave_temporaria.startswith(("carga_serie_", "reps_serie_")):
-                                del st.session_state[chave_temporaria]
+                        limpar_widgets_treino_sessao()
                         st.session_state.treino_ativo = None
                         st.session_state.treino_estado_carregado = ''
-                        st.session_state.cargas_sessao = {}
-                        st.session_state.reps_sessao = {}
-                        st.session_state.exercicios_concluidos = []
-                        st.session_state.ex_index = 0
-                        st.session_state.treino_finalizado = False
-                        st.session_state.notas_sessao = ""
-                        st.session_state.ultimo_salvamento_treino = ""
                         st.session_state.rascunho_servidor_ok = None
                         st.rerun()
 
@@ -4020,6 +4043,8 @@ else:
                                 chave_serie = f"{nome_chave}::serie_{numero_serie}"
                                 cargas_por_exercicio[chave_serie] = st.session_state.cargas_sessao.get(f"carga_{i}_serie_{numero_serie}", cargas_por_exercicio[nome_chave])
                                 reps_por_exercicio[chave_serie] = st.session_state.reps_sessao.get(f"reps_{i}_serie_{numero_serie}", reps_por_exercicio[nome_chave])
+                                if st.session_state.series_concluidas.get(f"ok_{i}_serie_{numero_serie}", False):
+                                    reps_por_exercicio[f"{nome_chave}::ok_{numero_serie}"] = 1
                         salvar_rascunho_treino(
                             st.session_state.email,
                             selecao_treino,
@@ -4104,14 +4129,9 @@ else:
                         st.markdown("<br>", unsafe_allow_html=True)
                         st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
                         if st.button("+ Novo Treino", use_container_width=True):
-                            st.session_state.ex_index = 0
-                            st.session_state.cargas_sessao = {}
-                            st.session_state.reps_sessao = {}
-                            st.session_state.exercicios_concluidos = []
+                            limpar_widgets_treino_sessao()
                             st.session_state.treino_ativo = None
                             st.session_state.treino_estado_carregado = ''
-                            st.session_state.treino_finalizado = False
-                            st.session_state.notas_sessao = ""
                             limpar_rascunho_treino(st.session_state.email, limpar_servidor=True)
                             ler_planilha.clear()
                             st.rerun()
@@ -4201,15 +4221,18 @@ else:
 
 
                         st.markdown("<p class='series-entry-title'>REGISTRE CADA SÉRIE</p>", unsafe_allow_html=True)
-                        st.markdown("<div class='series-entry-head'><span>#</span><span>CARGA</span><span>REPS</span></div>", unsafe_allow_html=True)
+                        st.markdown("<div class='series-entry-head'><span>#</span><span>CARGA</span><span>REPS</span><span>✓</span></div>", unsafe_allow_html=True)
                         cargas_registradas, reps_registradas = [], []
                         houve_alteracao_serie = False
-                        for numero_serie in range(max(1, series)):
+                        total_series_ex = max(1, series)
+                        for numero_serie in range(total_series_ex):
                             chave_carga_serie = f"carga_{idx_atual}_serie_{numero_serie}"
                             chave_reps_serie = f"reps_{idx_atual}_serie_{numero_serie}"
+                            chave_ok_serie = f"ok_{idx_atual}_serie_{numero_serie}"
                             carga_serie_atual = float(st.session_state.cargas_sessao.get(chave_carga_serie, carga_atual))
                             reps_serie_atual = int(st.session_state.reps_sessao.get(chave_reps_serie, reps))
-                            coluna_numero, coluna_carga, coluna_reps = st.columns([0.34, 1, 1])
+                            ok_serie_atual = bool(st.session_state.series_concluidas.get(chave_ok_serie, False))
+                            coluna_numero, coluna_carga, coluna_reps, coluna_ok = st.columns([0.32, 1, 0.9, 0.36])
                             with coluna_numero:
                                 st.markdown(f"<div class='series-number'>{numero_serie + 1}</div>", unsafe_allow_html=True)
                             with coluna_carga:
@@ -4222,121 +4245,155 @@ else:
                                     f"Repetições da série {numero_serie + 1}", min_value=0, value=reps_serie_atual,
                                     step=1, key=f"reps_serie_{idx_atual}_{numero_serie}", label_visibility="collapsed"
                                 )
-                            if float(carga_serie) != carga_serie_atual or int(reps_serie) != reps_serie_atual:
+                            with coluna_ok:
+                                st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+                                serie_ok = st.checkbox(
+                                    f"Concluir série {numero_serie + 1}",
+                                    value=ok_serie_atual,
+                                    key=f"serie_ok_{idx_atual}_{numero_serie}",
+                                    label_visibility="collapsed"
+                                )
+                            if (
+                                float(carga_serie) != carga_serie_atual
+                                or int(reps_serie) != reps_serie_atual
+                                or bool(serie_ok) != ok_serie_atual
+                            ):
                                 houve_alteracao_serie = True
                             st.session_state.cargas_sessao[chave_carga_serie] = float(carga_serie)
                             st.session_state.reps_sessao[chave_reps_serie] = int(reps_serie)
+                            st.session_state.series_concluidas[chave_ok_serie] = bool(serie_ok)
                             cargas_registradas.append(float(carga_serie))
                             reps_registradas.append(int(reps_serie))
+
+                        if total_series_ex > 1:
+                            if st.button(
+                                "📋 Repetir carga da série 1 nas demais",
+                                key=f"btn_repetir_s1_{idx_atual}",
+                                use_container_width=True
+                            ):
+                                carga_s1 = float(st.session_state.cargas_sessao.get(f"carga_{idx_atual}_serie_0", 0.0))
+                                for num_s in range(1, total_series_ex):
+                                    st.session_state.cargas_sessao[f"carga_{idx_atual}_serie_{num_s}"] = carga_s1
+                                    st.session_state.pop(f"carga_serie_{idx_atual}_{num_s}", None)
+                                st.session_state.cargas_sessao[chave] = max(carga_s1, st.session_state.cargas_sessao.get(chave, 0.0))
+                                persistir_treino_atual(salvar_servidor=False)
+                                st.rerun()
 
                         # A carga-resumo preserva os relatórios já existentes; o detalhe vai para a planilha.
                         st.session_state.cargas_sessao[chave] = max(cargas_registradas, default=0.0)
                         st.session_state.reps_sessao[f"reps_{idx_atual}"] = max(reps_registradas, default=0)
                         if houve_alteracao_serie:
-                            persistir_treino_atual(salvar_servidor=True)
+                            persistir_treino_atual(salvar_servidor=False)
 
                         if st.session_state.ultimo_salvamento_treino:
-                            st.caption(f"Treino salvo às {st.session_state.ultimo_salvamento_treino} · horário de Brasília")
+                            st.caption(f"Rascunho salvo às {st.session_state.ultimo_salvamento_treino} (sincroniza na nuvem ao avançar)")
                         if st.session_state.rascunho_servidor_ok is False:
                             st.warning(
                                 "O treino está salvo neste aparelho, mas a aba 'treinos_em_andamento' "
                                 "ainda não está disponível na planilha."
                             )
 
-                        with st.expander("⏱ Cronômetro de descanso"):
-                            timer_id = f"timer_{idx_atual}"
-                            st.components.v1.html(f"""
-                                <style>
-                                    * {{ box-sizing: border-box; }}
-                                    body {{ margin: 0; background: transparent; font-family: Inter, Arial, sans-serif; }}
-                                    .timer-card {{
-                                        background: #151515;
-                                        border: 1px solid rgba(255,255,255,.08);
-                                        border-radius: 8px;
-                                        padding: 14px;
-                                        color: #fff;
-                                        text-align: center;
-                                    }}
-                                    .timer-display {{
-                                        min-height: 40px;
-                                        display: flex;
-                                        align-items: center;
-                                        justify-content: center;
-                                        color: #f9c03d;
-                                        font-size: 32px;
-                                        font-weight: 800;
-                                        margin-bottom: 12px;
-                                    }}
-                                    .timer-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 7px; }}
-                                    .timer-btn {{
-                                        min-height: 42px;
-                                        border: 1px solid rgba(249,192,61,.42);
-                                        border-radius: 6px;
-                                        background: rgba(249,192,61,.06);
-                                        color: #f9c03d;
-                                        font-size: 13px;
-                                        font-weight: 700;
-                                        cursor: pointer;
-                                        transition: background .15s ease, color .15s ease, transform .1s ease;
-                                    }}
-                                    .timer-btn:hover, .timer-btn:focus {{
-                                        background: #f9c03d;
-                                        color: #111;
-                                        outline: none;
-                                    }}
-                                    .timer-btn:active {{ transform: scale(.97); }}
-                                    .timer-stop {{
-                                        width: 100%;
-                                        margin-top: 8px;
-                                        border-color: rgba(255,255,255,.15);
-                                        background: #202020;
-                                        color: #ddd;
-                                    }}
-                                    .timer-stop:hover, .timer-stop:focus {{ background: #2b2b2b; color: #fff; }}
-                                </style>
-                                <div class="timer-card">
-                                    <div id="{timer_id}_display" class="timer-display">00:00</div>
-                                    <div class="timer-grid">
-                                        <button class="timer-btn" onclick="startTimer(30)">30s</button>
-                                        <button class="timer-btn" onclick="startTimer(60)">60s</button>
-                                        <button class="timer-btn" onclick="startTimer(90)">90s</button>
-                                        <button class="timer-btn" onclick="startTimer(120)">120s</button>
-                                    </div>
+                        timer_id = f"timer_{idx_atual}"
+                        st.components.v1.html(f"""
+                            <style>
+                                * {{ box-sizing: border-box; }}
+                                body {{ margin: 0; background: transparent; font-family: Inter, Arial, sans-serif; }}
+                                .timer-card {{
+                                    background: #151515;
+                                    border: 1px solid rgba(255,255,255,.08);
+                                    border-radius: 10px;
+                                    padding: 10px 12px;
+                                    color: #fff;
+                                }}
+                                .timer-top {{
+                                    display: flex;
+                                    align-items: center;
+                                    justify-content: space-between;
+                                    margin-bottom: 8px;
+                                }}
+                                .timer-label {{
+                                    color: #999;
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    letter-spacing: 1.5px;
+                                }}
+                                .timer-display {{
+                                    color: #f9c03d;
+                                    font-size: 20px;
+                                    font-weight: 800;
+                                    line-height: 1;
+                                }}
+                                .timer-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }}
+                                .timer-btn {{
+                                    min-height: 36px;
+                                    border: 1px solid rgba(249,192,61,.42);
+                                    border-radius: 6px;
+                                    background: rgba(249,192,61,.06);
+                                    color: #f9c03d;
+                                    font-size: 12px;
+                                    font-weight: 700;
+                                    cursor: pointer;
+                                    transition: background .15s ease, color .15s ease, transform .1s ease;
+                                }}
+                                .timer-btn:hover, .timer-btn:focus {{
+                                    background: #f9c03d;
+                                    color: #111;
+                                    outline: none;
+                                }}
+                                .timer-btn:active {{ transform: scale(.97); }}
+                                .timer-stop {{
+                                    border-color: rgba(255,255,255,.15);
+                                    background: #202020;
+                                    color: #ddd;
+                                }}
+                                .timer-stop:hover, .timer-stop:focus {{ background: #2b2b2b; color: #fff; }}
+                            </style>
+                            <div class="timer-card">
+                                <div class="timer-top">
+                                    <span class="timer-label">⏱ CRONÔMETRO DE DESCANSO</span>
+                                    <span id="{timer_id}_display" class="timer-display">00:00</span>
+                                </div>
+                                <div class="timer-grid">
+                                    <button class="timer-btn" onclick="startTimer(30)">30s</button>
+                                    <button class="timer-btn" onclick="startTimer(60)">60s</button>
+                                    <button class="timer-btn" onclick="startTimer(90)">90s</button>
+                                    <button class="timer-btn" onclick="startTimer(120)">120s</button>
                                     <button class="timer-btn timer-stop" onclick="stopTimer()">Parar</button>
                                 </div>
-                                <script>
-                                    let intervalId = null;
-                                    let remaining = 0;
-                                    const display = document.getElementById('{timer_id}_display');
-                                    function renderTimer() {{
-                                        const min = String(Math.floor(remaining / 60)).padStart(2, '0');
-                                        const sec = String(remaining % 60).padStart(2, '0');
-                                        display.textContent = `${{min}}:${{sec}}`;
-                                    }}
-                                    function stopTimer() {{
-                                        if (intervalId) clearInterval(intervalId);
-                                        intervalId = null;
-                                    }}
-                                    function startTimer(seconds) {{
-                                        stopTimer();
-                                        remaining = seconds;
-                                        display.style.fontSize = '32px';
-                                        display.style.color = '#f9c03d';
+                            </div>
+                            <script>
+                                let intervalId = null;
+                                let remaining = 0;
+                                const display = document.getElementById('{timer_id}_display');
+                                function renderTimer() {{
+                                    const min = String(Math.floor(remaining / 60)).padStart(2, '0');
+                                    const sec = String(remaining % 60).padStart(2, '0');
+                                    display.textContent = `${{min}}:${{sec}}`;
+                                }}
+                                function stopTimer() {{
+                                    if (intervalId) clearInterval(intervalId);
+                                    intervalId = null;
+                                }}
+                                function startTimer(seconds) {{
+                                    stopTimer();
+                                    remaining = seconds;
+                                    display.style.fontSize = '20px';
+                                    display.style.color = '#f9c03d';
+                                    renderTimer();
+                                    intervalId = setInterval(() => {{
+                                        remaining -= 1;
                                         renderTimer();
-                                        intervalId = setInterval(() => {{
-                                            remaining -= 1;
-                                            renderTimer();
-                                            if (remaining <= 0) {{
-                                                stopTimer();
-                                                display.textContent = 'DESCANSO CONCLUÍDO';
-                                                display.style.fontSize = '16px';
-                                                display.style.color = '#7bd88f';
-                                                if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
-                                            }}
-                                        }}, 1000);
-                                    }}
-                                </script>
-                            """, height=165)
+                                        if (remaining <= 0) {{
+                                            stopTimer();
+                                            display.textContent = 'CONCLUÍDO!';
+                                            display.style.fontSize = '15px';
+                                            display.style.color = '#7bd88f';
+                                            if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+                                        }}
+                                    }}, 1000);
+                                }}
+                            </script>
+                        """, height=102)
 
                         concluidos_ao_finalizar = set(st.session_state.exercicios_concluidos) | {idx_atual}
                         pendentes = [i for i in range(total_ex) if i not in concluidos_ao_finalizar]
