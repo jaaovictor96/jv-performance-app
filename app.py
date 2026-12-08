@@ -1585,6 +1585,50 @@ def status_checkin_semanal(email_aluno: str, df_checkins: pd.DataFrame, referenc
         "eh_sexta": hoje.weekday() == 4,
     }
 
+
+def alerta_checkin_aluno(email_aluno: str, df_checkins: pd.DataFrame) -> dict:
+    """Identifica sinais de dor, baixa nota ou má recuperação no último check-in do aluno."""
+    email_norm = str(email_aluno or "").strip().lower()
+    if df_checkins is None or df_checkins.empty or not {"email", "data"}.issubset(df_checkins.columns):
+        return {"nivel": 0, "rotulo": "⚪ -", "detalhe": ""}
+
+    df_c = df_checkins.copy()
+    df_c["email_norm"] = df_c["email"].fillna("").astype(str).str.strip().str.lower()
+    df_c = df_c[df_c["email_norm"] == email_norm].copy()
+    if df_c.empty:
+        return {"nivel": 0, "rotulo": "⚪ -", "detalhe": ""}
+
+    df_c["_data_dt"] = parse_data_br(df_c["data"])
+    df_c = df_c.dropna(subset=["_data_dt"]).sort_values("_data_dt")
+    if df_c.empty:
+        return {"nivel": 0, "rotulo": "⚪ -", "detalhe": ""}
+
+    ultimo = df_c.iloc[-1]
+    nivel_dor = str(ultimo.get("nivel_dor", "") or "").strip()
+    dor_txt = str(ultimo.get("dor_desconforto", "") or "").strip()
+    rec_txt = str(ultimo.get("recuperacao_pos_treino", "") or "").strip()
+    nota = pd.to_numeric(ultimo.get("performance_semana"), errors="coerce")
+
+    dor_ignorada = {"", "nan", "none", "não", "nao", "sem dores", "nenhuma", "nenhum", "-"}
+    if nivel_dor == "Dor que atrapalhou o treino":
+        detalhe = dor_txt if dor_txt.lower() not in dor_ignorada else "dor que atrapalhou o treino"
+        return {"nivel": 2, "rotulo": "🔴 Dor no treino", "detalhe": detalhe}
+    if nivel_dor == "Incômodo leve":
+        detalhe = dor_txt if dor_txt.lower() not in dor_ignorada else "incômodo leve"
+        return {"nivel": 1, "rotulo": "🟡 Incômodo leve", "detalhe": detalhe}
+    if not nivel_dor and dor_txt.lower() not in dor_ignorada:
+        return {"nivel": 1, "rotulo": "🟡 Relato de dor", "detalhe": dor_txt}
+
+    motivos = []
+    if pd.notna(nota) and float(nota) <= 5:
+        motivos.append(f"nota {int(float(nota))}/10")
+    if rec_txt in ("Cansado", "Ruim", "Muito ruim"):
+        motivos.append(f"recuperação: {rec_txt.lower()}")
+    if motivos:
+        return {"nivel": 1, "rotulo": "🟡 Atenção", "detalhe": ", ".join(motivos)}
+
+    return {"nivel": 0, "rotulo": "🟢 Normal", "detalhe": ""}
+
 def _formatar_numero_br(valor, casas=1):
     try:
         return f"{float(valor):.{casas}f}".replace(".", ",")
@@ -1688,19 +1732,20 @@ def gerar_feedback_mensal(nome_aluno, periodo_ref, df_treinos_mes, df_checkins_m
 
     return "\n\n".join(paragrafos)
 
-def gerar_relatorio_mensal_html(nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes=""):
+def _preparar_dados_relatorio_mensal(nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes=""):
     periodo_txt = f"{_nome_mes_pt(periodo_ref.month).title()} de {periodo_ref.year}"
-    gerado_em = datetime.now().strftime("%d/%m/%Y às %H:%M")
+    gerado_em = agora_brasilia().strftime("%d/%m/%Y às %H:%M")
 
     if not df_treinos_mes.empty:
-        df_treinos_mes = df_treinos_mes.copy()
-        df_treinos_mes["data_dia"] = df_treinos_mes["data"].dt.date
-        dias_treinados = df_treinos_mes["data_dia"].nunique()
-        sessoes = df_treinos_mes.groupby(["data_dia", "treino"]).size().reset_index().shape[0] if "treino" in df_treinos_mes.columns else dias_treinados
-        total_exercicios = len(df_treinos_mes)
-        primeiro_treino = df_treinos_mes["data"].min().strftime("%d/%m/%Y")
-        ultimo_treino = df_treinos_mes["data"].max().strftime("%d/%m/%Y")
+        df_t = df_treinos_mes.copy()
+        df_t["data_dia"] = df_t["data"].dt.date
+        dias_treinados = int(df_t["data_dia"].nunique())
+        sessoes = int(df_t.groupby(["data_dia", "treino"]).size().reset_index().shape[0]) if "treino" in df_t.columns else dias_treinados
+        total_exercicios = int(len(df_t))
+        primeiro_treino = df_t["data"].min().strftime("%d/%m/%Y")
+        ultimo_treino = df_t["data"].max().strftime("%d/%m/%Y")
     else:
+        df_t = pd.DataFrame()
         dias_treinados = 0
         sessoes = 0
         total_exercicios = 0
@@ -1710,9 +1755,9 @@ def gerar_relatorio_mensal_html(nome_aluno, email_aluno, periodo_ref, df_treinos
     peso_inicio = peso_fim = variacao_peso = "-"
     feedback_final = "Nenhum check-in registrado no mês."
     if not df_checkins_mes.empty:
-        df_checkins_mes = df_checkins_mes.sort_values("data").copy()
-        if "peso" in df_checkins_mes.columns:
-            pesos = pd.to_numeric(df_checkins_mes["peso"], errors="coerce").dropna()
+        df_c_mes = df_checkins_mes.sort_values("data").copy()
+        if "peso" in df_c_mes.columns:
+            pesos = pd.to_numeric(df_c_mes["peso"], errors="coerce").dropna()
             if not pesos.empty:
                 peso_inicio_val = pesos.iloc[0]
                 peso_fim_val = pesos.iloc[-1]
@@ -1721,26 +1766,24 @@ def gerar_relatorio_mensal_html(nome_aluno, email_aluno, periodo_ref, df_treinos
                 peso_fim = f"{_formatar_numero_br(peso_fim_val)} kg"
                 sinal = "+" if variacao_val > 0 else ""
                 variacao_peso = f"{sinal}{_formatar_numero_br(variacao_val)} kg"
-        if "feedback" in df_checkins_mes.columns:
-            feedbacks = df_checkins_mes["feedback"].dropna().astype(str).str.strip()
+        if "feedback" in df_c_mes.columns:
+            feedbacks = df_c_mes["feedback"].dropna().astype(str).str.strip()
             feedbacks = feedbacks[feedbacks != ""]
             if not feedbacks.empty:
-                feedback_final = html.escape(feedbacks.iloc[-1])
+                feedback_final = feedbacks.iloc[-1]
 
-    linhas_treinos = ""
-    if not df_treinos_mes.empty and "treino" in df_treinos_mes.columns:
-        resumo_treinos = df_treinos_mes.groupby("treino").agg(
+    treinos_resumo = []
+    if not df_t.empty and "treino" in df_t.columns:
+        resumo_treinos = df_t.groupby("treino").agg(
             dias=("data_dia", "nunique"),
             registros=("treino", "size")
         ).reset_index().sort_values(["dias", "registros"], ascending=False)
         for _, row in resumo_treinos.iterrows():
-            linhas_treinos += f"<tr><td>{html.escape(str(row['treino']))}</td><td>{int(row['dias'])}</td><td>{int(row['registros'])}</td></tr>"
-    if not linhas_treinos:
-        linhas_treinos = "<tr><td colspan='3'>Sem treinos registrados no mês.</td></tr>"
+            treinos_resumo.append((str(row["treino"]), int(row["dias"]), int(row["registros"])))
 
-    linhas_progressao = ""
-    if not df_treinos_mes.empty and {"exercicio", "carga"}.issubset(df_treinos_mes.columns):
-        df_prog = df_treinos_mes.copy()
+    progressao = []
+    if not df_t.empty and {"exercicio", "carga"}.issubset(df_t.columns):
+        df_prog = df_t.copy()
         df_prog["carga"] = pd.to_numeric(df_prog["carga"], errors="coerce")
         df_prog = df_prog.dropna(subset=["carga"]).sort_values("data")
         itens = []
@@ -1752,25 +1795,53 @@ def gerar_relatorio_mensal_html(nome_aluno, email_aluno, periodo_ref, df_treinos
             delta = ultima - primeira
             if abs(delta) > 0.0001:
                 itens.append((str(exercicio), primeira, ultima, delta))
-        itens = sorted(itens, key=lambda x: abs(x[3]), reverse=True)[:8]
-        for exercicio, primeira, ultima, delta in itens:
+        for exercicio, primeira, ultima, delta in sorted(itens, key=lambda x: abs(x[3]), reverse=True)[:8]:
             sinal = "+" if delta > 0 else ""
-            linhas_progressao += (
-                f"<tr><td>{html.escape(exercicio)}</td>"
-                f"<td>{_formatar_numero_br(primeira)} kg</td>"
-                f"<td>{_formatar_numero_br(ultima)} kg</td>"
-                f"<td>{sinal}{_formatar_numero_br(delta)} kg</td></tr>"
-            )
-    if not linhas_progressao:
-        linhas_progressao = "<tr><td colspan='4'>Nenhuma alteração de carga registrada no mês.</td></tr>"
+            progressao.append((
+                exercicio,
+                f"{_formatar_numero_br(primeira)} kg",
+                f"{_formatar_numero_br(ultima)} kg",
+                f"{sinal}{_formatar_numero_br(delta)} kg"
+            ))
 
-    observacoes_html = html.escape(observacoes.strip()) if observacoes.strip() else "Feedback não informado."
+    return {
+        "nome_aluno": str(nome_aluno),
+        "email_aluno": str(email_aluno),
+        "periodo_txt": periodo_txt,
+        "gerado_em": gerado_em,
+        "dias_treinados": dias_treinados,
+        "sessoes": sessoes,
+        "total_exercicios": total_exercicios,
+        "primeiro_treino": primeiro_treino,
+        "ultimo_treino": ultimo_treino,
+        "peso_inicio": peso_inicio,
+        "peso_fim": peso_fim,
+        "variacao_peso": variacao_peso,
+        "feedback_final": feedback_final,
+        "observacoes": observacoes.strip() if observacoes.strip() else "Feedback não informado.",
+        "treinos_resumo": treinos_resumo,
+        "progressao": progressao,
+    }
+
+
+def gerar_relatorio_mensal_html(nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes=""):
+    dados = _preparar_dados_relatorio_mensal(
+        nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes
+    )
+    linhas_treinos = "".join(
+        f"<tr><td>{html.escape(t)}</td><td>{d}</td><td>{r}</td></tr>"
+        for t, d, r in dados["treinos_resumo"]
+    ) or "<tr><td colspan='3'>Sem treinos registrados no mês.</td></tr>"
+    linhas_progressao = "".join(
+        f"<tr><td>{html.escape(ex)}</td><td>{p}</td><td>{u}</td><td>{dl}</td></tr>"
+        for ex, p, u, dl in dados["progressao"]
+    ) or "<tr><td colspan='4'>Nenhuma alteração de carga registrada no mês.</td></tr>"
 
     return f"""<!doctype html>
 <html lang="pt-BR">
 <head>
 <meta charset="utf-8">
-<title>Relatório mensal - {html.escape(nome_aluno)} - {periodo_txt}</title>
+<title>Relatório mensal - {html.escape(dados['nome_aluno'])} - {dados['periodo_txt']}</title>
 <style>
 body {{ margin: 0; background: #0b0b0b; color: #f7f7f7; font-family: Arial, sans-serif; }}
 .page {{ max-width: 900px; margin: 0 auto; padding: 40px 28px; }}
@@ -1794,19 +1865,19 @@ th {{ color: #f9c03d; font-size: 12px; text-transform: uppercase; letter-spacing
 <div class="page">
 <div class="brand">JV PERFORMANCE</div>
 <h1>Relatório de acompanhamento</h1>
-<div class="muted">{periodo_txt} • {html.escape(nome_aluno)} • {html.escape(email_aluno)}</div>
+<div class="muted">{dados['periodo_txt']} • {html.escape(dados['nome_aluno'])} • {html.escape(dados['email_aluno'])}</div>
 
 <div class="grid">
-<div class="card"><div class="label">Dias treinados</div><div class="value">{dias_treinados}</div></div>
-<div class="card"><div class="label">Sessões</div><div class="value">{sessoes}</div></div>
-<div class="card"><div class="label">Exercícios registrados</div><div class="value">{total_exercicios}</div></div>
-<div class="card"><div class="label">Variação de peso</div><div class="value">{variacao_peso}</div></div>
+<div class="card"><div class="label">Dias treinados</div><div class="value">{dados['dias_treinados']}</div></div>
+<div class="card"><div class="label">Sessões</div><div class="value">{dados['sessoes']}</div></div>
+<div class="card"><div class="label">Exercícios registrados</div><div class="value">{dados['total_exercicios']}</div></div>
+<div class="card"><div class="label">Variação de peso</div><div class="value">{dados['variacao_peso']}</div></div>
 </div>
 
 <h2>Resumo do período</h2>
 <table>
 <tr><th>Primeiro treino</th><th>Último treino</th><th>Peso inicial</th><th>Peso final</th></tr>
-<tr><td>{primeiro_treino}</td><td>{ultimo_treino}</td><td>{peso_inicio}</td><td>{peso_fim}</td></tr>
+<tr><td>{dados['primeiro_treino']}</td><td>{dados['ultimo_treino']}</td><td>{dados['peso_inicio']}</td><td>{dados['peso_fim']}</td></tr>
 </table>
 
 <h2>Frequência por treino</h2>
@@ -1822,15 +1893,109 @@ th {{ color: #f9c03d; font-size: 12px; text-transform: uppercase; letter-spacing
 </table>
 
 <h2>Último relato do aluno</h2>
-<div class="note">{feedback_final}</div>
+<div class="note">{html.escape(dados['feedback_final'])}</div>
 
 <h2>Feedback mensal do coach</h2>
-<div class="note">{observacoes_html}</div>
+<div class="note">{html.escape(dados['observacoes'])}</div>
 
-<div class="footer">Relatório gerado em {gerado_em}. Dados obtidos a partir dos registros do app.</div>
+<div class="footer">Relatório gerado em {dados['gerado_em']}. Dados obtidos a partir dos registros do app.</div>
 </div>
 </body>
 </html>"""
+
+
+def gerar_relatorio_mensal_pdf(nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes=""):
+    """Gera o relatório mensal em PDF (bytes) via reportlab para envio direto ao aluno."""
+    try:
+        import io
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    except ImportError:
+        return None
+
+    dados = _preparar_dados_relatorio_mensal(
+        nome_aluno, email_aluno, periodo_ref, df_treinos_mes, df_checkins_mes, observacoes
+    )
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4,
+        leftMargin=36, rightMargin=36, topMargin=36, bottomMargin=36
+    )
+    estilos = getSampleStyleSheet()
+    cor_ouro = colors.HexColor("#C9921A")
+    cor_texto = colors.HexColor("#181818")
+    cor_cinza = colors.HexColor("#666666")
+    cor_borda = colors.HexColor("#DDDDDD")
+    cor_fundo_cab = colors.HexColor("#181818")
+
+    st_brand = ParagraphStyle("Brand", parent=estilos["Normal"], fontSize=10, textColor=cor_ouro, fontName="Helvetica-Bold", spaceAfter=4)
+    st_titulo = ParagraphStyle("Titulo", parent=estilos["Heading1"], fontSize=20, textColor=cor_texto, fontName="Helvetica-Bold", spaceAfter=4)
+    st_sub = ParagraphStyle("Sub", parent=estilos["Normal"], fontSize=10, textColor=cor_cinza, spaceAfter=14)
+    st_h2 = ParagraphStyle("H2", parent=estilos["Heading2"], fontSize=12, textColor=cor_ouro, fontName="Helvetica-Bold", spaceBefore=14, spaceAfter=6)
+    st_nota = ParagraphStyle("Nota", parent=estilos["Normal"], fontSize=10, textColor=cor_texto, leading=14)
+    st_rodape = ParagraphStyle("Rodape", parent=estilos["Normal"], fontSize=8, textColor=cor_cinza, spaceBefore=16)
+
+    def _tabela_estilizada(linhas, col_widths=None):
+        t = Table(linhas, colWidths=col_widths, hAlign="LEFT")
+        t.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), cor_fundo_cab),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.HexColor("#F9C03D")),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, 0), 9),
+            ("FONTSIZE", (0, 1), (-1, -1), 9),
+            ("TEXTCOLOR", (0, 1), (-1, -1), cor_texto),
+            ("GRID", (0, 0), (-1, -1), 0.5, cor_borda),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ("LEFTPADDING", (0, 0), (-1, -1), 8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+        ]))
+        return t
+
+    largura = A4[0] - 72
+    elementos = [
+        Paragraph("JV PERFORMANCE", st_brand),
+        Paragraph("Relatório de Acompanhamento", st_titulo),
+        Paragraph(
+            f"{html.escape(dados['periodo_txt'])} &bull; {html.escape(dados['nome_aluno'])} &bull; {html.escape(dados['email_aluno'])}",
+            st_sub
+        ),
+        _tabela_estilizada([
+            ["Dias treinados", "Sessões", "Exercícios", "Variação de peso"],
+            [str(dados["dias_treinados"]), str(dados["sessoes"]), str(dados["total_exercicios"]), dados["variacao_peso"]],
+        ], col_widths=[largura / 4] * 4),
+        Spacer(1, 10),
+        Paragraph("Resumo do período", st_h2),
+        _tabela_estilizada([
+            ["Primeiro treino", "Último treino", "Peso inicial", "Peso final"],
+            [dados["primeiro_treino"], dados["ultimo_treino"], dados["peso_inicio"], dados["peso_fim"]],
+        ], col_widths=[largura / 4] * 4),
+        Paragraph("Frequência por treino", st_h2),
+        _tabela_estilizada(
+            [["Treino", "Dias", "Registros"]] + (
+                [[t, str(d), str(r)] for t, d, r in dados["treinos_resumo"]]
+                or [["Sem treinos registrados no mês.", "-", "-"]]
+            ),
+            col_widths=[largura * 0.6, largura * 0.2, largura * 0.2]
+        ),
+        Paragraph("Alterações de carga", st_h2),
+        _tabela_estilizada(
+            [["Exercício", "Primeira carga", "Última carga", "Variação"]] + (
+                [[ex, p, u, dl] for ex, p, u, dl in dados["progressao"]]
+                or [["Nenhuma alteração de carga registrada no mês.", "-", "-", "-"]]
+            ),
+            col_widths=[largura * 0.46, largura * 0.18, largura * 0.18, largura * 0.18]
+        ),
+        Paragraph("Último relato do aluno", st_h2),
+        Paragraph(html.escape(dados["feedback_final"]).replace("\n", "<br/>"), st_nota),
+        Paragraph("Feedback mensal do coach", st_h2),
+        Paragraph(html.escape(dados["observacoes"]).replace("\n", "<br/>"), st_nota),
+        Paragraph(f"Relatório gerado em {dados['gerado_em']}.", st_rodape),
+    ]
+    doc.build(elementos)
+    return buffer.getvalue()
 
 def registrar_pagamento_aluno(pagamentos: pd.DataFrame, aluno_row, data_pagamento):
     df = pagamentos.copy()
@@ -2586,6 +2751,10 @@ else:
 
     elif ativar_dashboard:
         st.markdown("<h2 style='font-family:Space Grotesk;color:#F9C03D;margin-bottom:4px;'>PAINEL DO COACH</h2><p style='color:#777;font-family:Inter;font-size:12px;margin-top:0;'>Acompanhamento de treinos, check-ins e pagamentos</p>", unsafe_allow_html=True)
+        confirmacao_cadastro = st.session_state.pop('cadastro_aluno_salvo', None)
+        if confirmacao_cadastro:
+            st.success(confirmacao_cadastro)
+            st.toast('Cadastro atualizado!', icon='✅')
 
         try:
             df_usuarios = ler_sem_cache("usuarios")
@@ -2660,12 +2829,16 @@ else:
                         situacao = f'🔴 {dias_sem} dias sem treinar'
                         ordem_situacao = 3
                     info_ci = status_checkin_semanal(email_aluno, df_checkins_resumo, hoje)
+                    info_alerta = alerta_checkin_aluno(email_aluno, df_checkins_resumo)
                     linhas_controle.append({
                         'Aluno': nome_aluno,
                         'Último treino': ultima_data.strftime('%d/%m/%Y') if ultima_data else '-',
                         'Situação': situacao,
                         'Meta semanal': frequencia_semana,
                         'Check-in': info_ci['rotulo_coach'],
+                        'Atenção': info_alerta['rotulo'],
+                        '_alerta_nivel': info_alerta['nivel'],
+                        '_alerta_detalhe': info_alerta['detalhe'],
                         '_dias_ordem': dias_sem if dias_sem is not None else 9999,
                         '_ordem': ordem_situacao
                     })
@@ -2675,8 +2848,21 @@ else:
                 if df_controle.empty:
                     st.info('Nenhum aluno cadastrado.')
                 else:
+                    alertas_graves = df_controle[df_controle['_alerta_nivel'] >= 2]
+                    alertas_leves = df_controle[df_controle['_alerta_nivel'] == 1]
+                    if not alertas_graves.empty or not alertas_leves.empty:
+                        avisos_txt = []
+                        for _, r_al in alertas_graves.iterrows():
+                            det = f" ({r_al['_alerta_detalhe']})" if r_al['_alerta_detalhe'] else ""
+                            avisos_txt.append(f"🔴 **{r_al['Aluno']}**: dor no treino{det}")
+                        for _, r_al in alertas_leves.iterrows():
+                            det = f" ({r_al['_alerta_detalhe']})" if r_al['_alerta_detalhe'] else ""
+                            avisos_txt.append(f"🟡 **{r_al['Aluno']}**: {r_al['Atenção'].replace('🟡 ', '')}{det}")
+                        st.warning("Alertas do último check-in:\n\n" + "\n".join(f"- {item}" for item in avisos_txt))
                     st.dataframe(
-                        df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(columns=['_ordem', '_dias_ordem']),
+                        df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(
+                            columns=['_ordem', '_dias_ordem', '_alerta_nivel', '_alerta_detalhe']
+                        ),
                         hide_index=True,
                         use_container_width=True
                     )
@@ -2770,6 +2956,63 @@ else:
                         st.rerun()
                     except Exception as e:
                         st.error(f'Não foi possível atualizar o acesso: {e}')
+
+            with st.expander("✏️ Editar cadastro, mensalidade e senha", expanded=False):
+                linha_cad = aluno_selecionado.iloc[0]
+                valor_cad_num = pd.to_numeric(linha_cad.get('valor', 0), errors='coerce')
+                valor_cad_atual = float(valor_cad_num) if pd.notna(valor_cad_num) else 0.0
+                venc_cad_num = pd.to_numeric(linha_cad.get('vencimento', 10), errors='coerce')
+                venc_cad_atual = max(1, min(31, int(venc_cad_num))) if pd.notna(venc_cad_num) else 10
+                pix_bruto = linha_cad.get('chave_pix', '')
+                pix_cad_atual = '' if pd.isna(pix_bruto) or str(pix_bruto).strip().lower() in ('nan', 'none') else str(pix_bruto).strip()
+
+                with st.form(f"form_editar_cadastro_{email_vinculado}"):
+                    edit_nome = st.text_input("Nome completo", value=nome_sel)
+                    col_ed_val, col_ed_venc = st.columns(2)
+                    with col_ed_val:
+                        edit_valor = st.number_input("Mensalidade (R$)", min_value=0.0, value=valor_cad_atual, step=10.0)
+                    with col_ed_venc:
+                        edit_venc = st.number_input("Dia do vencimento", min_value=1, max_value=31, value=venc_cad_atual, step=1)
+                    edit_pix = st.text_input("Chave PIX", value=pix_cad_atual)
+                    edit_senha = st.text_input("Nova senha (opcional — deixe em branco para manter)", type="password")
+                    salvar_cadastro = st.form_submit_button("Salvar alterações do aluno", use_container_width=True)
+
+                if salvar_cadastro:
+                    novo_nome_limpo = edit_nome.strip()
+                    nova_senha_limpa = edit_senha.strip()
+                    if not novo_nome_limpo:
+                        st.warning("Informe o nome do aluno.")
+                    elif nova_senha_limpa and len(nova_senha_limpa) < 4:
+                        st.warning("A nova senha deve ter pelo menos 4 caracteres.")
+                    else:
+                        try:
+                            df_usuarios_edit = df_usuarios.copy()
+                            for col_cad in ('nome', 'valor', 'vencimento', 'chave_pix', 'senha'):
+                                if col_cad not in df_usuarios_edit.columns:
+                                    df_usuarios_edit[col_cad] = ''
+                            for col_str in ('nome', 'chave_pix', 'senha'):
+                                df_usuarios_edit[col_str] = df_usuarios_edit[col_str].astype('object')
+                            mascara_cad = (
+                                df_usuarios_edit['email'].astype(str).str.strip().str.lower() == email_vinculado
+                            )
+                            if not mascara_cad.any():
+                                st.error("Aluno não encontrado na planilha.")
+                            else:
+                                df_usuarios_edit.loc[mascara_cad, 'nome'] = novo_nome_limpo
+                                df_usuarios_edit.loc[mascara_cad, 'valor'] = float(edit_valor)
+                                df_usuarios_edit.loc[mascara_cad, 'vencimento'] = int(edit_venc)
+                                df_usuarios_edit.loc[mascara_cad, 'chave_pix'] = edit_pix.strip()
+                                if nova_senha_limpa:
+                                    df_usuarios_edit.loc[mascara_cad, 'senha'] = nova_senha_limpa
+                                conn.update(worksheet='usuarios', data=df_usuarios_edit)
+                                ler_planilha.clear()
+                                st.session_state.cadastro_aluno_salvo = f"Cadastro de {novo_nome_limpo} atualizado com sucesso."
+                                st.rerun()
+                        except Exception as e:
+                            if erro_quota_google(e):
+                                st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
+                            else:
+                                st.error(f"Não foi possível atualizar o cadastro: {e}")
 
             st.divider()
             st.markdown("#### Meta de frequência")
@@ -3127,15 +3370,38 @@ else:
                 df_ci_relatorio,
                 observacoes_relatorio
             )
-            nome_arquivo_relatorio = f"relatorio_{nome_sel.lower().replace(' ', '_')}_{mes_relatorio_label.replace('/', '-')}.html"
-            st.download_button(
-                'Baixar relatório mensal',
-                data=relatorio_html.encode('utf-8'),
-                file_name=nome_arquivo_relatorio,
-                mime='text/html',
-                use_container_width=True,
-                key=f'download_relatorio_{email_vinculado}_{mes_relatorio_label}'
+            relatorio_pdf = gerar_relatorio_mensal_pdf(
+                nome_sel,
+                email_vinculado,
+                periodo_relatorio,
+                df_relatorio_treinos,
+                df_ci_relatorio,
+                observacoes_relatorio
             )
+            base_nome_arquivo = f"relatorio_{nome_sel.lower().replace(' ', '_')}_{mes_relatorio_label.replace('/', '-')}"
+            col_dl_pdf, col_dl_html = st.columns(2)
+            with col_dl_pdf:
+                if relatorio_pdf is not None:
+                    st.download_button(
+                        '📥 Baixar relatório (PDF)',
+                        data=relatorio_pdf,
+                        file_name=f"{base_nome_arquivo}.pdf",
+                        mime='application/pdf',
+                        use_container_width=True,
+                        type='primary',
+                        key=f'download_relatorio_pdf_{email_vinculado}_{mes_relatorio_label}'
+                    )
+                else:
+                    st.info("Instale `reportlab` para habilitar a exportação em PDF.")
+            with col_dl_html:
+                st.download_button(
+                    '🌐 Baixar relatório (HTML)',
+                    data=relatorio_html.encode('utf-8'),
+                    file_name=f"{base_nome_arquivo}.html",
+                    mime='text/html',
+                    use_container_width=True,
+                    key=f'download_relatorio_{email_vinculado}_{mes_relatorio_label}'
+                )
 
             st.divider()
             st.markdown('### 💳 Registrar Pagamento')
@@ -3693,8 +3959,10 @@ else:
                         st.session_state.rascunho_servidor_ok = None
                         st.rerun()
 
-                    # Pré-carrega cargas históricas sem misturá-las com a carga editada hoje.
+                    # Pré-carrega cargas e séries históricas sem misturá-las com a carga editada hoje.
                     cargas_historicas = {}
+                    reps_historicas = {}
+                    series_historicas = {}
                     historico_ordenado = historico_geral.copy()
                     if not historico_ordenado.empty and 'data' in historico_ordenado.columns:
                         historico_ordenado['_data_dt'] = parse_data_br(historico_ordenado['data'])
@@ -3702,17 +3970,38 @@ else:
                     for idx, row in exercicios_df.iterrows():
                         chave = f"carga_{idx}"
                         carga_ant = 0.0
+                        reps_ant = 0
+                        series_ant = []
                         if not historico_ordenado.empty:
                             filtro = historico_ordenado[
                                 (historico_ordenado['email_aluno'] == st.session_state.email) &
                                 (historico_ordenado['exercicio'] == row['exercicio'])
                             ]
                             if not filtro.empty:
-                                carga_hist_valor = pd.to_numeric(filtro.iloc[-1]['carga'], errors='coerce')
+                                ultima_linha = filtro.iloc[-1]
+                                carga_hist_valor = pd.to_numeric(ultima_linha.get('carga'), errors='coerce')
                                 carga_ant = float(carga_hist_valor) if pd.notna(carga_hist_valor) else 0.0
+                                reps_hist_valor = pd.to_numeric(ultima_linha.get('reps_realizadas'), errors='coerce')
+                                reps_ant = int(reps_hist_valor) if pd.notna(reps_hist_valor) else 0
+                                raw_series = ultima_linha.get('series_detalhadas', '')
+                                if pd.notna(raw_series) and str(raw_series).strip().startswith('['):
+                                    try:
+                                        parsed_series = json.loads(str(raw_series))
+                                        if isinstance(parsed_series, list):
+                                            series_ant = parsed_series
+                                    except Exception:
+                                        series_ant = []
                         cargas_historicas[chave] = carga_ant
+                        reps_historicas[chave] = reps_ant
+                        series_historicas[chave] = series_ant
                         if chave not in st.session_state.cargas_sessao:
                             st.session_state.cargas_sessao[chave] = carga_ant
+                        for num_s, item_s in enumerate(series_ant):
+                            chave_cs = f"{chave}_serie_{num_s}"
+                            if chave_cs not in st.session_state.cargas_sessao:
+                                c_s = pd.to_numeric(item_s.get('carga'), errors='coerce') if isinstance(item_s, dict) else None
+                                if pd.notna(c_s):
+                                    st.session_state.cargas_sessao[chave_cs] = float(c_s)
                         reps_chave = f"reps_{idx}"
                         if reps_chave not in st.session_state.reps_sessao:
                             reps_planejadas = pd.to_numeric(row.get('reps'), errors='coerce')
@@ -3843,6 +4132,8 @@ else:
                         chave = f"carga_{idx_atual}"
                         carga_atual = st.session_state.cargas_sessao[chave]
                         ultima_carga_historica = cargas_historicas.get(chave, 0.0)
+                        ultima_reps_historica = reps_historicas.get(chave, 0)
+                        ultimas_series_hist = series_historicas.get(chave, [])
 
                         concluidos_unicos = sorted(set(st.session_state.exercicios_concluidos))
                         pct = int((len(concluidos_unicos) / total_ex) * 100)
@@ -3857,14 +4148,48 @@ else:
                             <p class='progress-label'>Exercício {idx_atual + 1} de {total_ex} · {len(concluidos_unicos)} concluído(s)</p>
                         """, unsafe_allow_html=True)
 
+                        if total_ex > 1:
+                            opcoes_nav_ex = [
+                                f"{'✅' if i in concluidos_unicos else ('▶️' if i == idx_atual else '⬜')} {i + 1}. {ex_r['exercicio']}"
+                                for i, ex_r in exercicios_df.iterrows()
+                            ]
+                            idx_escolhido = st.selectbox(
+                                "Ir para exercício (trocar ordem):",
+                                list(range(total_ex)),
+                                index=idx_atual,
+                                format_func=lambda i: opcoes_nav_ex[i],
+                                key=f"nav_exercicio_{idx_atual}_{len(concluidos_unicos)}"
+                            )
+                            if idx_escolhido != idx_atual:
+                                st.session_state.ex_index = int(idx_escolhido)
+                                persistir_treino_atual(salvar_servidor=True)
+                                st.rerun()
+
                         series = int(float(row['series'])) if pd.notnull(row.get('series')) else 0
                         reps   = int(float(row['reps']))   if pd.notnull(row.get('reps'))   else 0
+
+                        if ultimas_series_hist:
+                            partes_hist = []
+                            for num_s, item_s in enumerate(ultimas_series_hist):
+                                if isinstance(item_s, dict):
+                                    c_s = pd.to_numeric(item_s.get('carga'), errors='coerce')
+                                    r_s = pd.to_numeric(item_s.get('reps'), errors='coerce')
+                                    c_txt = _formatar_numero_br(c_s) if pd.notna(c_s) else "0"
+                                    r_txt = str(int(r_s)) if pd.notna(r_s) else "0"
+                                    partes_hist.append(f"S{num_s + 1} {c_txt}kg×{r_txt}")
+                            texto_ultima_sessao = "Última sessão: " + " · ".join(partes_hist) if partes_hist else f"Última carga: {ultima_carga_historica:.1f} kg"
+                        elif ultima_carga_historica > 0 and ultima_reps_historica > 0:
+                            texto_ultima_sessao = f"Última sessão: {_formatar_numero_br(ultima_carga_historica)} kg × {ultima_reps_historica} reps"
+                        elif ultima_carga_historica > 0:
+                            texto_ultima_sessao = f"Última carga: {_formatar_numero_br(ultima_carga_historica)} kg"
+                        else:
+                            texto_ultima_sessao = "Sem registro anterior"
 
                         st.markdown(f"""
                             <div class='ex-card'>
                                 <p class='ex-label'>{treino_nome_html}</p>
                                 <p class='ex-name'>{exercicio_nome_html}</p>{observacao_bloco}<p class='ex-meta'>{series} SÉRIES × {reps} REPS</p>
-                                <p class='ex-pr'>Última carga: {ultima_carga_historica:.1f} kg</p>
+                                <p class='ex-pr'>{html.escape(texto_ultima_sessao)}</p>
                             </div>
                         """, unsafe_allow_html=True)
 
@@ -4013,9 +4338,11 @@ else:
                                 </script>
                             """, height=165)
 
-                        eh_ultimo = (idx_atual == total_ex - 1)
+                        concluidos_ao_finalizar = set(st.session_state.exercicios_concluidos) | {idx_atual}
+                        pendentes = [i for i in range(total_ex) if i not in concluidos_ao_finalizar]
+                        pronto_para_finalizar = (idx_atual == total_ex - 1) or (len(pendentes) == 0)
 
-                        if eh_ultimo:
+                        if pronto_para_finalizar:
                             notas = st.text_area(
                                 "💬 Feedback do Atleta (opcional)",
                                 value=st.session_state.notas_sessao,
@@ -4024,18 +4351,29 @@ else:
                             )
                             st.session_state.notas_sessao = notas
                             persistir_treino_atual()
-                            concluidos_ao_finalizar = set(st.session_state.exercicios_concluidos) | {idx_atual}
-                            pendentes = [i for i in range(total_ex) if i not in concluidos_ao_finalizar]
                             confirmar_incompleto = True
                             if pendentes:
                                 st.warning(f"Há {len(pendentes)} exercício(s) não concluído(s).")
+                                if st.button(
+                                    f"↩️ Ir para exercício pendente ({pendentes[0] + 1}. {exercicios_df.iloc[pendentes[0]]['exercicio']})",
+                                    key="btn_ir_pendente",
+                                    use_container_width=True
+                                ):
+                                    st.session_state.ex_index = int(pendentes[0])
+                                    persistir_treino_atual(salvar_servidor=True)
+                                    st.rerun()
                                 confirmar_incompleto = st.checkbox(
                                     "Finalizar mesmo assim",
                                     key="confirmar_treino_incompleto"
                                 )
                             col_ant, col_fin = st.columns(2)
                             with col_ant:
-                                if st.button("← Anterior", key="btn_ant_final", use_container_width=True):
+                                if st.button(
+                                    "← Anterior",
+                                    key="btn_ant_final",
+                                    use_container_width=True,
+                                    disabled=(idx_atual <= 0)
+                                ):
                                     st.session_state.ex_index -= 1
                                     persistir_treino_atual(salvar_servidor=True)
                                     st.rerun()
@@ -4087,7 +4425,8 @@ else:
                                 if st.button("Concluir exercício →", key=f"btn_prox_{idx_atual}", use_container_width=True):
                                     if idx_atual not in st.session_state.exercicios_concluidos:
                                         st.session_state.exercicios_concluidos.append(idx_atual)
-                                    st.session_state.ex_index += 1
+                                    proximos_pendentes = [i for i in pendentes if i > idx_atual] + [i for i in pendentes if i < idx_atual]
+                                    st.session_state.ex_index = proximos_pendentes[0] if proximos_pendentes else min(total_ex - 1, idx_atual + 1)
                                     persistir_treino_atual(salvar_servidor=True)
                                     st.rerun()
                                 st.markdown('</div>', unsafe_allow_html=True)
