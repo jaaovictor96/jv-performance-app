@@ -2638,7 +2638,6 @@ else:
 
     # ---- PAINEL DO COACH ----
     ativar_dashboard = st.session_state.email == EMAIL_COACH
-    mostrar_montador_sidebar = False
     nome_aluno_sidebar = 'Nenhum aluno selecionado'
     if st.session_state.email == EMAIL_COACH:
         st.sidebar.divider()
@@ -2737,35 +2736,10 @@ else:
                         else:
                             st.error(f"Não foi possível cadastrar o aluno: {e}")
 
-        st.sidebar.divider()
-        mostrar_montador_sidebar = st.sidebar.checkbox(
-            "🏋️ Montador de Treinos",
-            key="coach_montador_sidebar_visivel"
-        )
-
     # ==========================================================
     # DASHBOARD DO COACH
     # ==========================================================
-    if mostrar_montador_sidebar:
-        try:
-            df_usuarios_montador = ler_sem_cache("usuarios")
-            if df_usuarios_montador.empty:
-                st.info("Nenhum aluno cadastrado para montar um protocolo.")
-            else:
-                df_usuarios_montador['email'] = (
-                    df_usuarios_montador['email'].astype(str).str.strip().str.lower()
-                )
-                df_alunos_montador = df_usuarios_montador[
-                    df_usuarios_montador['email'] != EMAIL_COACH.lower()
-                ].copy()
-                render_montador_treinos(df_alunos_montador)
-        except Exception as e:
-            if erro_quota_google(e):
-                st.warning("O Google Sheets está temporariamente ocupado. Aguarde cerca de um minuto e tente novamente.")
-            else:
-                st.error(f"Não foi possível abrir o montador de treinos: {e}")
-
-    elif ativar_dashboard:
+    if ativar_dashboard:
         st.markdown("<h2 style='font-family:Space Grotesk;color:#F9C03D;margin-bottom:4px;'>PAINEL DO COACH</h2><p style='color:#777;font-family:Inter;font-size:12px;margin-top:0;'>Acompanhamento de treinos, check-ins e pagamentos</p>", unsafe_allow_html=True)
         confirmacao_cadastro = st.session_state.pop('cadastro_aluno_salvo', None)
         if confirmacao_cadastro:
