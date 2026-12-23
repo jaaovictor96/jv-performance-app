@@ -6,7 +6,13 @@ from zoneinfo import ZoneInfo
 import plotly.express as px
 import time
 import base64
+import difflib
 import json
+import re
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
 try:
     import extra_streamlit_components as stx
 except ModuleNotFoundError:
@@ -212,10 +218,228 @@ def preparar_catalogo_exercicios(df_treinos, df_biblioteca):
     if catalogo.empty:
         return pd.DataFrame(columns=COLUNAS_BIBLIOTECA_EXERCICIOS)
     catalogo["exercicio"] = catalogo["exercicio"].fillna("").astype(str).str.strip()
+    catalogo["video_url"] = catalogo["video_url"].fillna("").astype(str).str.strip()
     catalogo = catalogo[catalogo["exercicio"] != ""].copy()
     catalogo["_chave"] = catalogo["exercicio"].str.lower()
-    catalogo = catalogo.drop_duplicates("_chave", keep="first").drop(columns="_chave")
+    videos_validos = (
+        catalogo[catalogo["video_url"] != ""]
+        .drop_duplicates("_chave", keep="first")
+        .set_index("_chave")["video_url"]
+        .to_dict()
+    )
+    catalogo = catalogo.drop_duplicates("_chave", keep="first").copy()
+    catalogo["video_url"] = catalogo.apply(
+        lambda r: r["video_url"] or videos_validos.get(r["_chave"], ""),
+        axis=1,
+    )
+    catalogo = catalogo.drop(columns="_chave")
     return catalogo.sort_values("exercicio", key=lambda s: s.str.lower()).reset_index(drop=True)
+
+
+def extrair_id_pasta_drive(valor: str) -> str:
+    texto = str(valor or "").strip()
+    if not texto:
+        return ""
+    for padrao in (
+        r"/folders/([a-zA-Z0-9_-]+)",
+        r"[?&]id=([a-zA-Z0-9_-]+)",
+        r"^([a-zA-Z0-9_-]{15,})$",
+    ):
+        match = re.search(padrao, texto)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _obter_token_google_drive():
+    try:
+        cfg_raw = st.secrets["connections"]["gsheets"]
+        cfg = {k: cfg_raw[k] for k in cfg_raw}
+    except Exception as exc:
+        raise RuntimeError(
+            "Credenciais [connections.gsheets] não encontradas em secrets.toml."
+        ) from exc
+
+    client_email = str(cfg.get("client_email", "")).strip()
+    private_key = str(cfg.get("private_key", "")).replace("\\n", "\n").strip()
+    if not client_email or not private_key:
+        raise RuntimeError(
+            "O [connections.gsheets] precisa ter 'client_email' e 'private_key' de uma Conta de Serviço."
+        )
+
+    try:
+        from google.auth.transport.requests import Request as GoogleAuthRequest
+        from google.oauth2.service_account import Credentials
+    except ImportError as exc:
+        raise RuntimeError(
+            "Biblioteca google-auth não disponível neste ambiente."
+        ) from exc
+
+    info = {
+        "type": cfg.get("type", "service_account"),
+        "project_id": cfg.get("project_id", ""),
+        "private_key_id": cfg.get("private_key_id", ""),
+        "private_key": private_key,
+        "client_email": client_email,
+        "client_id": cfg.get("client_id", ""),
+        "auth_uri": cfg.get("auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+        "token_uri": cfg.get("token_uri", "https://oauth2.googleapis.com/token"),
+        "auth_provider_x509_cert_url": cfg.get(
+            "auth_provider_x509_cert_url", "https://www.googleapis.com/oauth2/v1/certs"
+        ),
+        "client_x509_cert_url": cfg.get("client_x509_cert_url", ""),
+    }
+    creds = Credentials.from_service_account_info(
+        info, scopes=["https://www.googleapis.com/auth/drive.readonly"]
+    )
+    creds.refresh(GoogleAuthRequest())
+    return creds.token, client_email
+
+
+def listar_videos_pasta_drive(pasta_id_ou_url: str, max_pastas: int = 50):
+    pasta_id = extrair_id_pasta_drive(pasta_id_ou_url)
+    if not pasta_id:
+        raise ValueError("Informe um link ou ID válido de pasta do Google Drive.")
+
+    token, client_email = _obter_token_google_drive()
+    extensoes_video = (".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v")
+    fila = [(pasta_id, "")]
+    visitadas = set()
+    videos = []
+
+    while fila and len(visitadas) < max_pastas:
+        atual_id, grupo_atual = fila.pop(0)
+        if atual_id in visitadas:
+            continue
+        visitadas.add(atual_id)
+
+        page_token = None
+        while True:
+            params = {
+                "q": f"'{atual_id}' in parents and trashed = false",
+                "fields": "nextPageToken,files(id,name,mimeType)",
+                "pageSize": "200",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            url = "https://www.googleapis.com/drive/v3/files?" + urllib.parse.urlencode(params)
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    dados = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                corpo = err.read().decode("utf-8", errors="ignore")
+                if err.code == 403 and ("accessNotConfigured" in corpo or "has not been used" in corpo):
+                    raise RuntimeError(
+                        "A Google Drive API ainda não está ativada no seu projeto do Google Cloud."
+                    ) from err
+                if err.code in (403, 404):
+                    raise RuntimeError(
+                        f"Sem acesso à pasta no Drive. Compartilhe a pasta com {client_email} (Leitor)."
+                    ) from err
+                raise RuntimeError(f"Erro ao consultar Google Drive ({err.code}): {corpo[:200]}") from err
+
+            for item in dados.get("files", []):
+                fid = str(item.get("id", "")).strip()
+                fname = str(item.get("name", "")).strip()
+                mime = str(item.get("mimeType", "")).strip().lower()
+                if not fid or not fname:
+                    continue
+                if mime == "application/vnd.google-apps.folder":
+                    fila.append((fid, fname))
+                elif mime.startswith("video/") or fname.lower().endswith(extensoes_video):
+                    nome_sem_ext = re.sub(r"\.[^.]{2,5}$", "", fname).strip()
+                    nome_limpo = re.sub(r"^\d+\s*[-._)]\s*", "", nome_sem_ext).strip() or nome_sem_ext
+                    videos.append({
+                        "id": fid,
+                        "nome_arquivo": fname,
+                        "nome_limpo": nome_limpo,
+                        "grupo_muscular": grupo_atual,
+                        "video_url": f"https://drive.google.com/file/d/{fid}/view",
+                    })
+
+            page_token = dados.get("nextPageToken")
+            if not page_token:
+                break
+
+    return videos, client_email
+
+
+def _normalizar_nome_exercicio(texto: str) -> str:
+    sem_ext = re.sub(r"\.[^.]{2,5}$", "", str(texto or "").strip())
+    sem_num = re.sub(r"^\d+\s*[-._)]\s*", "", sem_ext)
+    sem_acento = unicodedata.normalize("NFKD", sem_num).encode("ascii", "ignore").decode("ascii")
+    limpo = re.sub(r"[^a-z0-9]+", " ", sem_acento.lower()).strip()
+    return re.sub(r"\s+", " ", limpo)
+
+
+def _calcular_similaridade_exercicio(nome_a: str, nome_b: str) -> float:
+    na = _normalizar_nome_exercicio(nome_a)
+    nb = _normalizar_nome_exercicio(nome_b)
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    tokens_a = set(na.split())
+    tokens_b = set(nb.split())
+    if tokens_a and tokens_b and (tokens_a.issubset(tokens_b) or tokens_b.issubset(tokens_a)):
+        cobertura = min(len(tokens_a), len(tokens_b)) / max(len(tokens_a), len(tokens_b))
+        ratio = max(ratio, 0.72 + 0.25 * cobertura)
+    return ratio
+
+
+def _sugerir_vinculos_drive(videos_drive, df_biblioteca, df_treinos=None):
+    existentes = {}
+    if df_biblioteca is not None and not df_biblioteca.empty:
+        for _, r in dataframe_com_colunas(df_biblioteca, COLUNAS_BIBLIOTECA_EXERCICIOS).iterrows():
+            nome = str(r.get("exercicio", "")).strip()
+            if nome:
+                existentes[nome.lower()] = {
+                    "exercicio": nome,
+                    "grupo_muscular": str(r.get("grupo_muscular", "")).strip(),
+                }
+    if df_treinos is not None and not df_treinos.empty and "exercicio" in df_treinos.columns:
+        for nome_raw in df_treinos["exercicio"].dropna().astype(str):
+            nome = nome_raw.strip()
+            if nome and nome.lower() not in existentes:
+                existentes[nome.lower()] = {"exercicio": nome, "grupo_muscular": ""}
+
+    lista_existentes = list(existentes.values())
+    linhas = []
+    for vid in videos_drive:
+        melhor_ex = None
+        melhor_score = 0.0
+        for ex in lista_existentes:
+            score = _calcular_similaridade_exercicio(ex["exercicio"], vid["nome_limpo"])
+            if score > melhor_score:
+                melhor_score = score
+                melhor_ex = ex
+
+        if melhor_ex is not None and melhor_score >= 0.72:
+            nome_destino = melhor_ex["exercicio"]
+            grupo_destino = melhor_ex["grupo_muscular"] or vid.get("grupo_muscular", "")
+            rotulo = "Exata" if melhor_score >= 0.999 else f"{int(round(melhor_score * 100))}%"
+        else:
+            nome_destino = vid["nome_limpo"]
+            grupo_destino = vid.get("grupo_muscular", "")
+            rotulo = "Novo da pasta"
+
+        linhas.append({
+            "incluir": True,
+            "exercicio": nome_destino,
+            "grupo_muscular": grupo_destino,
+            "arquivo_drive": vid["nome_arquivo"],
+            "correspondencia": rotulo,
+            "video_url": vid["video_url"],
+        })
+
+    df_res = pd.DataFrame(linhas)
+    if not df_res.empty:
+        df_res = df_res.sort_values(["correspondencia", "exercicio"], kind="stable").reset_index(drop=True)
+    return df_res
 
 
 def preparar_sugestoes_exercicios(df_treinos, email_aluno=""):
@@ -339,7 +563,12 @@ def exibir_confirmacoes_montador():
         st.toast('Protocolo excluído!', icon='🗑️')
 
 
-def render_aba_biblioteca_exercicios(df_biblioteca_montador, key_suffix=''):
+def render_aba_biblioteca_exercicios(df_biblioteca_montador, key_suffix='', df_treinos=None):
+    confirmacao_drive = st.session_state.pop(f'drive_sync_ok{key_suffix}', None)
+    if confirmacao_drive:
+        st.success(confirmacao_drive)
+        st.toast('Vídeos vinculados!', icon='✅')
+
     if df_biblioteca_montador.empty:
         st.info('A biblioteca ainda não foi criada. Os exercícios já usados nos protocolos aparecem como catálogo inicial.')
     else:
@@ -365,6 +594,180 @@ def render_aba_biblioteca_exercicios(df_biblioteca_montador, key_suffix=''):
             hide_index=True,
             use_container_width=True
         )
+
+    with st.expander('🔄 Sincronizar vídeos do Google Drive', expanded=bool(st.session_state.get(f'drive_preview{key_suffix}') is not None)):
+        st.caption(
+            'Cole o link ou ID da pasta do Drive onde estão seus vídeos. '
+            'A pasta precisa estar compartilhada como Leitor com o client_email da conta de serviço.'
+        )
+        if 'drive_pasta_videos_url' not in st.session_state:
+            try:
+                gs_cfg = st.secrets["connections"]["gsheets"]
+                st.session_state.drive_pasta_videos_url = str(
+                    gs_cfg.get("drive_folder_id") or gs_cfg.get("drive_folder") or ""
+                ).strip()
+            except Exception:
+                st.session_state.drive_pasta_videos_url = ""
+
+        col_pasta, col_btn_drive = st.columns([3, 1])
+        with col_pasta:
+            pasta_drive_input = st.text_input(
+                'Link ou ID da pasta no Drive',
+                value=st.session_state.get('drive_pasta_videos_url', ''),
+                placeholder='https://drive.google.com/drive/folders/...',
+                key=f'drive_folder_input{key_suffix}'
+            )
+        with col_btn_drive:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            buscar_drive = st.button(
+                '🔍 Buscar vídeos',
+                key=f'btn_buscar_drive{key_suffix}',
+                use_container_width=True
+            )
+
+        if buscar_drive:
+            st.session_state.drive_pasta_videos_url = pasta_drive_input.strip()
+            try:
+                with st.spinner('Lendo vídeos da pasta do Google Drive...'):
+                    videos_drive, email_sa = listar_videos_pasta_drive(pasta_drive_input)
+                if not videos_drive:
+                    st.session_state.pop(f'drive_preview{key_suffix}', None)
+                    st.info(
+                        f'Nenhum vídeo encontrado nessa pasta. Confirme se ela foi compartilhada com {email_sa}.'
+                    )
+                else:
+                    st.session_state[f'drive_preview{key_suffix}'] = _sugerir_vinculos_drive(
+                        videos_drive, df_biblioteca_montador, df_treinos
+                    )
+                    st.rerun()
+            except Exception as e:
+                st.error(f'Não foi possível buscar os vídeos no Drive: {e}')
+
+        df_preview_drive = st.session_state.get(f'drive_preview{key_suffix}')
+        if isinstance(df_preview_drive, pd.DataFrame) and not df_preview_drive.empty:
+            st.caption(
+                f'{len(df_preview_drive)} vídeo(s) encontrado(s). Confira a correspondência e ajuste os nomes se precisar:'
+            )
+            df_drive_editado = st.data_editor(
+                df_preview_drive,
+                hide_index=True,
+                use_container_width=True,
+                column_config={
+                    'incluir': st.column_config.CheckboxColumn('Incluir', default=True),
+                    'exercicio': st.column_config.TextColumn('Exercício no app', required=True),
+                    'grupo_muscular': st.column_config.TextColumn('Grupo muscular'),
+                    'arquivo_drive': st.column_config.TextColumn('Arquivo no Drive', disabled=True),
+                    'correspondencia': st.column_config.TextColumn('Correspondência', disabled=True),
+                    'video_url': st.column_config.TextColumn('Link do vídeo'),
+                },
+                key=f'editor_drive_preview{key_suffix}'
+            )
+            backfill_treinos = st.checkbox(
+                'Preencher também nos treinos já cadastrados dos alunos que estiverem sem vídeo',
+                value=True,
+                key=f'drive_backfill_treinos{key_suffix}'
+            )
+            col_salvar_drv, col_limpar_drv = st.columns(2)
+            with col_salvar_drv:
+                confirmar_drive = st.button(
+                    '✅ Salvar vínculos na biblioteca',
+                    key=f'btn_salvar_drive{key_suffix}',
+                    type='primary',
+                    use_container_width=True
+                )
+            with col_limpar_drv:
+                if st.button(
+                    'Cancelar prévia',
+                    key=f'btn_limpar_drive{key_suffix}',
+                    use_container_width=True
+                ):
+                    st.session_state.pop(f'drive_preview{key_suffix}', None)
+                    st.rerun()
+
+            if confirmar_drive:
+                selecionados = df_drive_editado[df_drive_editado['incluir'] == True].copy()
+                selecionados['exercicio'] = selecionados['exercicio'].fillna('').astype(str).str.strip()
+                selecionados['video_url'] = selecionados['video_url'].fillna('').astype(str).str.strip()
+                selecionados = selecionados[(selecionados['exercicio'] != '') & (selecionados['video_url'] != '')]
+                if selecionados.empty:
+                    st.warning('Marque pelo menos um vídeo válido para salvar.')
+                else:
+                    try:
+                        df_bib_atual = garantir_aba_montador(
+                            'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS
+                        )
+                        existentes_map = {}
+                        if not df_bib_atual.empty:
+                            for _, row_b in df_bib_atual.iterrows():
+                                ch = str(row_b.get('exercicio', '')).strip().lower()
+                                if ch:
+                                    existentes_map[ch] = row_b
+
+                        novas_linhas_bib = []
+                        chaves_atualizadas = set()
+                        mapa_videos_salvos = {}
+                        for _, row_s in selecionados.iterrows():
+                            nome_ex = row_s['exercicio']
+                            ch = nome_ex.lower()
+                            chaves_atualizadas.add(ch)
+                            antigo = existentes_map.get(ch, {})
+                            grupo_final = str(row_s.get('grupo_muscular', '') or '').strip() or str(antigo.get('grupo_muscular', '') or '').strip()
+                            equip_final = str(antigo.get('equipamento', '') or '').strip()
+                            instr_final = str(antigo.get('instrucoes', '') or '').strip()
+                            url_final = row_s['video_url']
+                            mapa_videos_salvos[ch] = url_final
+                            novas_linhas_bib.append({
+                                'exercicio': nome_ex,
+                                'grupo_muscular': grupo_final,
+                                'equipamento': equip_final,
+                                'video_url': url_final,
+                                'instrucoes': instr_final,
+                            })
+
+                        if not df_bib_atual.empty:
+                            ch_series = df_bib_atual['exercicio'].fillna('').astype(str).str.strip().str.lower()
+                            df_bib_restante = df_bib_atual[~ch_series.isin(chaves_atualizadas)].copy()
+                        else:
+                            df_bib_restante = pd.DataFrame(columns=COLUNAS_BIBLIOTECA_EXERCICIOS)
+
+                        df_bib_final = pd.concat(
+                            [df_bib_restante, pd.DataFrame(novas_linhas_bib)],
+                            ignore_index=True
+                        )[COLUNAS_BIBLIOTECA_EXERCICIOS]
+                        conn.update(worksheet='biblioteca_exercicios', data=df_bib_final)
+
+                        qtd_treinos_atualizados = 0
+                        if backfill_treinos:
+                            df_t_atual = dataframe_com_colunas(
+                                ler_sem_cache('planilha_treinos'),
+                                ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+                            )
+                            if not df_t_atual.empty:
+                                df_t_atual['video_url'] = df_t_atual['video_url'].astype('object')
+                                video_vazio = df_t_atual['video_url'].fillna('').astype(str).str.strip().str.lower().isin(['', 'nan', 'none'])
+                                ch_t = df_t_atual['exercicio'].fillna('').astype(str).str.strip().str.lower()
+                                videos_encontrados = ch_t.map(mapa_videos_salvos)
+                                mask_atualizar_t = video_vazio & videos_encontrados.notna()
+                                qtd_treinos_atualizados = int(mask_atualizar_t.sum())
+                                if qtd_treinos_atualizados > 0:
+                                    df_t_atual.loc[mask_atualizar_t, 'video_url'] = videos_encontrados[mask_atualizar_t]
+                                    conn.update(worksheet='planilha_treinos', data=df_t_atual)
+
+                        ler_planilha.clear()
+                        st.session_state.pop(f'drive_preview{key_suffix}', None)
+                        extra_treinos = (
+                            f' e {qtd_treinos_atualizados} item(ns) de treino atualizado(s).'
+                            if qtd_treinos_atualizados > 0 else '.'
+                        )
+                        st.session_state[f'drive_sync_ok{key_suffix}'] = (
+                            f'{len(novas_linhas_bib)} exercício(s) vinculado(s) na biblioteca{extra_treinos}'
+                        )
+                        st.rerun()
+                    except Exception as e:
+                        if erro_quota_google(e):
+                            st.warning('O Google Sheets está temporariamente ocupado. Aguarde um minuto e tente novamente.')
+                        else:
+                            st.error(f'Não foi possível salvar os vínculos: {e}')
 
     with st.expander('Cadastrar exercício na biblioteca', expanded=False):
         with st.form(f'form_novo_exercicio_biblioteca{key_suffix}', clear_on_submit=True):
@@ -671,21 +1074,53 @@ def render_editor_protocolo(
 
     total_series_editor = int(pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0).sum()) if not linhas_atuais.empty else 0
     total_reps_editor = int((pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0) * pd.to_numeric(linhas_atuais['reps'], errors='coerce').fillna(0)).sum()) if not linhas_atuais.empty else 0
-    st.caption(f'{len(linhas_atuais)} exercício(s) · {total_series_editor} séries · {total_reps_editor} reps · Edite direto na tabela ou remova abaixo.')
+    st.caption(f'{len(linhas_atuais)} exercício(s) · {total_series_editor} séries · {total_reps_editor} reps · Edite direto na tabela ou reordene/remova abaixo.')
 
     if not linhas_atuais.empty:
-        col_rem_ex, col_rem_btn = st.columns([3, 1])
+        col_rem_ex, col_subir_btn, col_descer_btn, col_rem_btn = st.columns([2.2, .6, .6, .8])
         with col_rem_ex:
-            idx_remover = st.selectbox(
-                'Remover exercício do treino',
+            idx_acao = st.selectbox(
+                'Reordenar ou remover exercício',
                 list(range(len(linhas_atuais))),
                 format_func=lambda i: f"{int(linhas_atuais.iloc[i]['ordem'])}. {linhas_atuais.iloc[i]['exercicio']}",
                 key=f'remover_exercicio_{email_vinculado}_{versao_montador}'
             )
+        with col_subir_btn:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button(
+                '⬆️',
+                key=f'btn_subir_exercicio_{email_vinculado}',
+                disabled=(idx_acao <= 0),
+                help='Subir exercício',
+                use_container_width=True
+            ):
+                linhas_reord = linhas_atuais.copy().reset_index(drop=True)
+                linhas_reord.iloc[[idx_acao - 1, idx_acao]] = linhas_reord.iloc[[idx_acao, idx_acao - 1]].values
+                linhas_reord['ordem'] = range(1, len(linhas_reord) + 1)
+                st.session_state.montador_treino_nome = nome_treino_editor.strip()
+                st.session_state.montador_linhas = linhas_reord
+                st.session_state.montador_versao = int(versao_montador) + 1
+                st.rerun()
+        with col_descer_btn:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button(
+                '⬇️',
+                key=f'btn_descer_exercicio_{email_vinculado}',
+                disabled=(idx_acao >= len(linhas_atuais) - 1),
+                help='Descer exercício',
+                use_container_width=True
+            ):
+                linhas_reord = linhas_atuais.copy().reset_index(drop=True)
+                linhas_reord.iloc[[idx_acao, idx_acao + 1]] = linhas_reord.iloc[[idx_acao + 1, idx_acao]].values
+                linhas_reord['ordem'] = range(1, len(linhas_reord) + 1)
+                st.session_state.montador_treino_nome = nome_treino_editor.strip()
+                st.session_state.montador_linhas = linhas_reord
+                st.session_state.montador_versao = int(versao_montador) + 1
+                st.rerun()
         with col_rem_btn:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
             if st.button('🗑️ Remover', key=f'btn_remover_exercicio_{email_vinculado}', use_container_width=True):
-                linhas_restantes = linhas_atuais.drop(index=linhas_atuais.index[idx_remover]).reset_index(drop=True)
+                linhas_restantes = linhas_atuais.drop(index=linhas_atuais.index[idx_acao]).reset_index(drop=True)
                 linhas_restantes['ordem'] = range(1, len(linhas_restantes) + 1)
                 st.session_state.montador_treino_nome = nome_treino_editor.strip()
                 st.session_state.montador_linhas = linhas_restantes
@@ -1117,7 +1552,7 @@ def render_montador_treinos(df_alunos_coach):
         ])
 
         with aba_biblioteca:
-            render_aba_biblioteca_exercicios(df_biblioteca_montador)
+            render_aba_biblioteca_exercicios(df_biblioteca_montador, df_treinos=df_treinos_montador)
 
         with aba_montar:
             exibir_confirmacoes_montador()
@@ -2013,6 +2448,99 @@ def gerar_relatorio_mensal_pdf(nome_aluno, email_aluno, periodo_ref, df_treinos_
     doc.build(elementos)
     return buffer.getvalue()
 
+
+def formatar_link_whatsapp(numero: str, mensagem: str) -> str:
+    digitos = re.sub(r"\D", "", str(numero or ""))
+    if digitos.startswith("0") and len(digitos) in (11, 12):
+        digitos = digitos.lstrip("0")
+    if len(digitos) in (10, 11):
+        digitos = "55" + digitos
+    if len(digitos) < 12:
+        return ""
+    return f"https://wa.me/{digitos}?text={urllib.parse.quote(str(mensagem or ''))}"
+
+
+def _estilizar_grafico_jv(fig, titulo_y: str = ""):
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(18,17,17,0.85)",
+        font=dict(color="#cccccc", family="Inter, sans-serif", size=12),
+        margin=dict(l=12, r=12, t=24, b=12),
+        height=260,
+        xaxis=dict(title="", gridcolor="rgba(255,255,255,0.06)", showline=False),
+        yaxis=dict(title=titulo_y, gridcolor="rgba(255,255,255,0.06)", showline=False),
+        hovermode="x unified",
+    )
+    fig.update_traces(line=dict(color="#F9C03D", width=2.5), marker=dict(color="#F9C03D", size=7))
+    return fig
+
+
+def render_graficos_evolucao(df_treinos_hist: pd.DataFrame, df_checkins_hist: pd.DataFrame, email_aluno: str, key_prefix: str):
+    """Renderiza gráficos de evolução de carga por exercício e peso corporal."""
+    email_norm = str(email_aluno or "").strip().lower()
+    col_g1, col_g2 = st.columns(2)
+
+    with col_g1:
+        st.markdown("**🏋️ Progressão de carga**")
+        df_ex = pd.DataFrame()
+        if df_treinos_hist is not None and not df_treinos_hist.empty and {"email_aluno", "exercicio", "carga", "data"}.issubset(df_treinos_hist.columns):
+            df_ex = df_treinos_hist.copy()
+            df_ex["email_aluno"] = df_ex["email_aluno"].astype(str).str.strip().str.lower()
+            df_ex = df_ex[df_ex["email_aluno"] == email_norm].copy()
+            df_ex["data_dt"] = parse_data_br(df_ex["data"])
+            df_ex["carga_num"] = pd.to_numeric(df_ex["carga"], errors="coerce")
+            df_ex["exercicio"] = df_ex["exercicio"].fillna("").astype(str).str.strip()
+            df_ex = df_ex.dropna(subset=["data_dt", "carga_num"])
+            df_ex = df_ex[(df_ex["exercicio"] != "") & (df_ex["carga_num"] > 0)].sort_values("data_dt")
+
+        if df_ex.empty:
+            st.info("Ainda não há registros de carga suficientes para gerar o gráfico.")
+        else:
+            contagem_ex = df_ex["exercicio"].value_counts()
+            opcoes_ex = contagem_ex.index.tolist()
+            ex_sel = st.selectbox(
+                "Exercício",
+                opcoes_ex,
+                key=f"graf_ex_{key_prefix}_{email_norm}"
+            )
+            serie_ex = df_ex[df_ex["exercicio"] == ex_sel].copy()
+            serie_ex["Data"] = serie_ex["data_dt"].dt.strftime("%d/%m/%Y")
+            fig_ex = px.line(
+                serie_ex,
+                x="data_dt",
+                y="carga_num",
+                markers=True,
+                hover_data={"Data": True, "data_dt": False, "carga_num": ":.1f"},
+                labels={"carga_num": "Carga (kg)"},
+            )
+            st.plotly_chart(_estilizar_grafico_jv(fig_ex, "Carga (kg)"), use_container_width=True)
+
+    with col_g2:
+        st.markdown("**⚖️ Evolução de peso corporal**")
+        df_peso = pd.DataFrame()
+        if df_checkins_hist is not None and not df_checkins_hist.empty and {"email", "data", "peso"}.issubset(df_checkins_hist.columns):
+            df_peso = df_checkins_hist.copy()
+            df_peso["email"] = df_peso["email"].astype(str).str.strip().str.lower()
+            df_peso = df_peso[df_peso["email"] == email_norm].copy()
+            df_peso["data_dt"] = parse_data_br(df_peso["data"])
+            df_peso["peso_num"] = pd.to_numeric(df_peso["peso"], errors="coerce")
+            df_peso = df_peso.dropna(subset=["data_dt", "peso_num"])
+            df_peso = df_peso[df_peso["peso_num"] > 0].sort_values("data_dt")
+
+        if df_peso.empty:
+            st.info("Ainda não há pesos registrados nos check-ins.")
+        else:
+            df_peso["Data"] = df_peso["data_dt"].dt.strftime("%d/%m/%Y")
+            fig_peso = px.line(
+                df_peso,
+                x="data_dt",
+                y="peso_num",
+                markers=True,
+                hover_data={"Data": True, "data_dt": False, "peso_num": ":.1f"},
+                labels={"peso_num": "Peso (kg)"},
+            )
+            st.plotly_chart(_estilizar_grafico_jv(fig_peso, "Peso (kg)"), use_container_width=True)
+
 def registrar_pagamento_aluno(pagamentos: pd.DataFrame, aluno_row, data_pagamento):
     df = pagamentos.copy()
     estrutura = ["email_aluno", "valor", "vencimento", "status", "data_pagamento", "chave_pix"]
@@ -2643,6 +3171,12 @@ else:
         st.sidebar.divider()
         st.sidebar.subheader("🛠 PAINEL DO COACH")
         st.sidebar.caption("Visão geral e movimentação de alunos")
+        apenas_ativos_coach = st.sidebar.checkbox(
+            "Mostrar apenas alunos ativos",
+            value=True,
+            key="coach_apenas_ativos",
+            help="Desmarque para exibir também ex-alunos/inativos na lista e nas tabelas."
+        )
         try:
             df_alunos_sidebar = ler_sem_cache("usuarios")
             if not df_alunos_sidebar.empty and {'email', 'nome'}.issubset(df_alunos_sidebar.columns):
@@ -2650,6 +3184,10 @@ else:
                 df_alunos_sidebar = df_alunos_sidebar[
                     df_alunos_sidebar['email'] != EMAIL_COACH.lower()
                 ].copy().sort_values('nome', key=lambda s: s.astype(str).str.lower())
+                if apenas_ativos_coach:
+                    df_alunos_sidebar = df_alunos_sidebar[
+                        df_alunos_sidebar.apply(lambda a: acesso_aluno_ativo(a.get('acesso_ativo', True)), axis=1)
+                    ].copy()
                 df_alunos_sidebar['_nome_base'] = df_alunos_sidebar['nome'].fillna('').astype(str).str.strip()
                 df_alunos_sidebar['_rotulo_sidebar'] = df_alunos_sidebar.apply(
                     lambda aluno: (
@@ -2689,6 +3227,7 @@ else:
                         "Dia do vencimento", min_value=1, max_value=31, value=10, step=1
                     )
                 nova_chave_pix = st.text_input("Chave PIX (opcional)")
+                novo_aluno_whatsapp = st.text_input("WhatsApp com DDD (opcional)", placeholder="Ex.: 11999998888")
                 cadastrar_aluno = st.form_submit_button("Cadastrar aluno", use_container_width=True)
 
             if cadastrar_aluno:
@@ -2707,7 +3246,7 @@ else:
                         else:
                             for coluna in [
                                 "nome", "email", "senha", "valor", "vencimento",
-                                "chave_pix", "acesso_ativo", "treinos_semanais"
+                                "chave_pix", "whatsapp", "acesso_ativo", "treinos_semanais"
                             ]:
                                 if coluna not in df_novos_alunos.columns:
                                     df_novos_alunos[coluna] = ""
@@ -2719,6 +3258,7 @@ else:
                                 "valor": float(novo_aluno_valor),
                                 "vencimento": int(novo_aluno_vencimento),
                                 "chave_pix": nova_chave_pix.strip(),
+                                "whatsapp": novo_aluno_whatsapp.strip(),
                                 "acesso_ativo": "ativo",
                                 "treinos_semanais": 0,
                             })
@@ -2769,6 +3309,11 @@ else:
             # Sem aluno selecionado, o coach vê o panorama de toda a carteira.
             if nome_aluno_sidebar == 'Nenhum aluno selecionado':
                 # ---- CONTROLE GERAL DE TREINOS ----
+                df_alunos_overview = df_alunos_coach.copy()
+                if st.session_state.get("coach_apenas_ativos", True):
+                    df_alunos_overview = df_alunos_overview[
+                        df_alunos_overview.apply(lambda a: acesso_aluno_ativo(a.get('acesso_ativo', True)), axis=1)
+                    ].copy()
                 hoje = agora_brasilia().date()
                 df_checkins_resumo = carregar_checkins_seguro()
                 registros_validos = pd.DataFrame()
@@ -2780,7 +3325,7 @@ else:
                     registros_validos['data_dia'] = registros_validos['data_dt'].dt.date
 
                 linhas_controle = []
-                for _, aluno in df_alunos_coach.iterrows():
+                for _, aluno in df_alunos_overview.iterrows():
                     email_aluno = str(aluno.get('email', '')).strip().lower()
                     nome_aluno = str(aluno.get('nome', email_aluno)).strip() or email_aluno
                     hist_aluno = registros_validos[registros_validos['email_aluno'] == email_aluno] if not registros_validos.empty else pd.DataFrame()
@@ -2861,7 +3406,7 @@ else:
                 try:
                     df_pag_resumo = carregar_pagamentos_seguro()
                     linhas_pag_resumo = []
-                    for _, aluno_pag in df_alunos_coach.iterrows():
+                    for _, aluno_pag in df_alunos_overview.iterrows():
                         info_pag = status_pagamento_aluno(aluno_pag, df_pag_resumo)
                         nome_pag = str(aluno_pag.get('nome', info_pag['email'])).strip() or info_pag['email']
                         vencimento_pag = info_pag['vencimento']
@@ -2955,6 +3500,8 @@ else:
                 venc_cad_atual = max(1, min(31, int(venc_cad_num))) if pd.notna(venc_cad_num) else 10
                 pix_bruto = linha_cad.get('chave_pix', '')
                 pix_cad_atual = '' if pd.isna(pix_bruto) or str(pix_bruto).strip().lower() in ('nan', 'none') else str(pix_bruto).strip()
+                wpp_bruto = linha_cad.get('whatsapp', '')
+                wpp_cad_atual = '' if pd.isna(wpp_bruto) or str(wpp_bruto).strip().lower() in ('nan', 'none') else str(wpp_bruto).strip()
 
                 with st.form(f"form_editar_cadastro_{email_vinculado}"):
                     edit_nome = st.text_input("Nome completo", value=nome_sel)
@@ -2963,7 +3510,11 @@ else:
                         edit_valor = st.number_input("Mensalidade (R$)", min_value=0.0, value=valor_cad_atual, step=10.0)
                     with col_ed_venc:
                         edit_venc = st.number_input("Dia do vencimento", min_value=1, max_value=31, value=venc_cad_atual, step=1)
-                    edit_pix = st.text_input("Chave PIX", value=pix_cad_atual)
+                    col_ed_pix, col_ed_wpp = st.columns(2)
+                    with col_ed_pix:
+                        edit_pix = st.text_input("Chave PIX", value=pix_cad_atual)
+                    with col_ed_wpp:
+                        edit_whatsapp = st.text_input("WhatsApp com DDD", value=wpp_cad_atual, placeholder="Ex.: 11999998888")
                     edit_senha = st.text_input("Nova senha (opcional — deixe em branco para manter)", type="password")
                     salvar_cadastro = st.form_submit_button("Salvar alterações do aluno", use_container_width=True)
 
@@ -2977,10 +3528,10 @@ else:
                     else:
                         try:
                             df_usuarios_edit = df_usuarios.copy()
-                            for col_cad in ('nome', 'valor', 'vencimento', 'chave_pix', 'senha'):
+                            for col_cad in ('nome', 'valor', 'vencimento', 'chave_pix', 'whatsapp', 'senha'):
                                 if col_cad not in df_usuarios_edit.columns:
                                     df_usuarios_edit[col_cad] = ''
-                            for col_str in ('nome', 'chave_pix', 'senha'):
+                            for col_str in ('nome', 'chave_pix', 'whatsapp', 'senha'):
                                 df_usuarios_edit[col_str] = df_usuarios_edit[col_str].astype('object')
                             mascara_cad = (
                                 df_usuarios_edit['email'].astype(str).str.strip().str.lower() == email_vinculado
@@ -2992,6 +3543,7 @@ else:
                                 df_usuarios_edit.loc[mascara_cad, 'valor'] = float(edit_valor)
                                 df_usuarios_edit.loc[mascara_cad, 'vencimento'] = int(edit_venc)
                                 df_usuarios_edit.loc[mascara_cad, 'chave_pix'] = edit_pix.strip()
+                                df_usuarios_edit.loc[mascara_cad, 'whatsapp'] = edit_whatsapp.strip()
                                 if nova_senha_limpa:
                                     df_usuarios_edit.loc[mascara_cad, 'senha'] = nova_senha_limpa
                                 conn.update(worksheet='usuarios', data=df_usuarios_edit)
@@ -3003,6 +3555,83 @@ else:
                                 st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
                             else:
                                 st.error(f"Não foi possível atualizar o cadastro: {e}")
+
+            with st.expander("📣 Recado no app e WhatsApp", expanded=False):
+                confirmacao_recado = st.session_state.pop('recado_coach_salvo', None)
+                if confirmacao_recado:
+                    st.success(confirmacao_recado)
+                    st.toast('Recado atualizado!', icon='✅')
+                msg_atual_raw = linha_cad.get('mensagem_coach', '')
+                msg_atual = '' if pd.isna(msg_atual_raw) or str(msg_atual_raw).strip().lower() in ('nan', 'none') else str(msg_atual_raw).strip()
+                novo_recado = st.text_area(
+                    "Mensagem que aparece em destaque quando o aluno abre o app",
+                    value=msg_atual,
+                    placeholder="Ex.: Parabéns pela evolução essa semana! Subi a carga do supino no Treino A.",
+                    key=f"recado_coach_input_{email_vinculado}"
+                )
+                col_env_rec, col_limp_rec = st.columns(2)
+                with col_env_rec:
+                    enviar_recado = st.button(
+                        "📣 Enviar recado no app",
+                        key=f"btn_enviar_recado_{email_vinculado}",
+                        type="primary",
+                        use_container_width=True
+                    )
+                with col_limp_rec:
+                    limpar_recado = st.button(
+                        "Limpar recado",
+                        key=f"btn_limpar_recado_{email_vinculado}",
+                        disabled=not bool(msg_atual),
+                        use_container_width=True
+                    )
+
+                if enviar_recado or limpar_recado:
+                    texto_salvar_msg = "" if limpar_recado else novo_recado.strip()
+                    try:
+                        df_usuarios_msg = df_usuarios.copy()
+                        if 'mensagem_coach' not in df_usuarios_msg.columns:
+                            df_usuarios_msg['mensagem_coach'] = ''
+                        df_usuarios_msg['mensagem_coach'] = df_usuarios_msg['mensagem_coach'].astype('object')
+                        mask_msg = df_usuarios_msg['email'].astype(str).str.strip().str.lower() == email_vinculado
+                        if mask_msg.any():
+                            df_usuarios_msg.loc[mask_msg, 'mensagem_coach'] = texto_salvar_msg
+                            conn.update(worksheet='usuarios', data=df_usuarios_msg)
+                            ler_planilha.clear()
+                            st.session_state.recado_coach_salvo = (
+                                "Recado removido." if limpar_recado else f"Recado enviado para {nome_sel}."
+                            )
+                            st.rerun()
+                    except Exception as e:
+                        if erro_quota_google(e):
+                            st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
+                        else:
+                            st.error(f"Não foi possível atualizar o recado: {e}")
+
+                if wpp_cad_atual:
+                    primeiro_nome_wpp = nome_sel.split()[0] if nome_sel.split() else "atleta"
+                    pix_msg = f" Chave PIX: {pix_cad_atual}." if pix_cad_atual else ""
+                    val_msg = f" no valor de R$ {_formatar_numero_br(valor_cad_atual, 2)}" if valor_cad_atual > 0 else ""
+                    msg_cobranca = (
+                        f"Olá {primeiro_nome_wpp}, tudo bem? Passando para lembrar da mensalidade da consultoria"
+                        f"{val_msg} (vencimento dia {venc_cad_atual}).{pix_msg}"
+                    )
+                    msg_checkin = (
+                        f"Fala {primeiro_nome_wpp}! Tudo certo? Não esquece de responder o check-in da semana no app "
+                        "para eu analisar sua evolução e ajustar os treinos 💪"
+                    )
+                    link_cobranca = formatar_link_whatsapp(wpp_cad_atual, msg_cobranca)
+                    link_checkin = formatar_link_whatsapp(wpp_cad_atual, msg_checkin)
+                    if link_cobranca or link_checkin:
+                        st.divider()
+                        col_w1, col_w2 = st.columns(2)
+                        with col_w1:
+                            if link_cobranca:
+                                st.link_button("💬 Cobrar mensalidade", link_cobranca, use_container_width=True)
+                        with col_w2:
+                            if link_checkin:
+                                st.link_button("📝 Lembrar check-in", link_checkin, use_container_width=True)
+                else:
+                    st.caption("Cadastre o WhatsApp do aluno acima para liberar os atalhos de cobrança e check-in.")
 
             st.divider()
             st.markdown("#### Meta de frequência")
@@ -3110,6 +3739,44 @@ else:
                     )
                 cal_html += "</div></div>"
                 st.markdown(cal_html, unsafe_allow_html=True)
+
+            st.markdown("### 📈 Evolução de Cargas e Peso")
+            df_ci_coach_graf = carregar_checkins_seguro()
+            render_graficos_evolucao(df_coach, df_ci_coach_graf, email_vinculado, key_prefix="coach")
+
+            st.markdown("### 💬 Últimos treinos e comentários")
+            if df_aluno.empty:
+                st.info(f"{nome_sel} ainda não possui treinos registrados.")
+            else:
+                df_sessoes = df_aluno.copy()
+                if 'treino' not in df_sessoes.columns:
+                    df_sessoes['treino'] = 'Treino'
+                if 'comentario' not in df_sessoes.columns:
+                    df_sessoes['comentario'] = ''
+                df_sessoes['carga_num'] = pd.to_numeric(df_sessoes.get('carga', 0), errors='coerce').fillna(0.0)
+                df_sessoes['comentario'] = df_sessoes['comentario'].fillna('').astype(str).str.strip()
+                df_sessoes.loc[df_sessoes['comentario'].str.lower().isin(['nan', 'none']), 'comentario'] = ''
+                resumo_sessoes = (
+                    df_sessoes.groupby(['data_dia', 'treino'], as_index=False)
+                    .agg(
+                        Exercicios=('exercicio', 'count'),
+                        Carga_max=('carga_num', 'max'),
+                        Comentario=('comentario', lambda s: next((x for x in s if x), '-'))
+                    )
+                    .sort_values('data_dia', ascending=False)
+                    .head(10)
+                )
+                resumo_sessoes['Data'] = pd.to_datetime(resumo_sessoes['data_dia']).dt.strftime('%d/%m/%Y')
+                resumo_sessoes['Carga máx.'] = resumo_sessoes['Carga_max'].apply(lambda v: f"{_formatar_numero_br(v)} kg" if v > 0 else "-")
+                st.dataframe(
+                    resumo_sessoes[['Data', 'treino', 'Exercicios', 'Carga máx.', 'Comentario']].rename(columns={
+                        'treino': 'Treino',
+                        'Exercicios': 'Exercícios',
+                        'Comentario': 'Comentário do aluno'
+                    }),
+                    hide_index=True,
+                    use_container_width=True
+                )
 
             st.markdown("### 📋 Protocolo de Treino")
             exibir_confirmacoes_montador()
@@ -3240,7 +3907,7 @@ else:
                     with aba_hist_inline:
                         render_aba_historico_protocolos(df_historico_inline, email_vinculado)
                     with aba_bib_inline:
-                        render_aba_biblioteca_exercicios(df_biblioteca_inline, key_suffix='_inline')
+                        render_aba_biblioteca_exercicios(df_biblioteca_inline, key_suffix='_inline', df_treinos=df_treinos_todos)
 
                 if st.session_state.get('montador_email') == email_vinculado:
                     if df_biblioteca_inline is None:
@@ -3629,8 +4296,8 @@ else:
         df_checkins_aluno = carregar_checkins_seguro()
         info_checkin_aluno = status_checkin_semanal(st.session_state.email, df_checkins_aluno)
 
-        # ---- ABAS: TREINO | CHECK-IN ----
-        if st.session_state.aba_ativa not in ('treino', 'checkin'):
+        # ---- ABAS: TREINO | CHECK-IN | EVOLUÇÃO ----
+        if st.session_state.aba_ativa not in ('treino', 'checkin', 'evolucao'):
             st.session_state.aba_ativa = 'treino'
 
         if info_checkin_aluno['pendente_aviso'] and st.session_state.aba_ativa != 'checkin':
@@ -3652,7 +4319,7 @@ else:
                 st.session_state.aba_ativa = 'checkin'
                 st.rerun()
 
-        col_t, col_c = st.columns(2)
+        col_t, col_c, col_e = st.columns(3)
         with col_t:
             is_treino = st.session_state.aba_ativa == 'treino'
             st.markdown(f'<div class="{"btn-primary" if is_treino else ""}">', unsafe_allow_html=True)
@@ -3662,10 +4329,17 @@ else:
             st.markdown('</div>', unsafe_allow_html=True)
         with col_c:
             is_checkin = st.session_state.aba_ativa == 'checkin'
-            rotulo_tab_checkin = "📝 Check-in • Pendente" if info_checkin_aluno['pendente_aviso'] else "📝 Check-in"
+            rotulo_tab_checkin = "📝 Check-in • !" if info_checkin_aluno['pendente_aviso'] else "📝 Check-in"
             st.markdown(f'<div class="{"btn-primary" if is_checkin else ""}">', unsafe_allow_html=True)
             if st.button(rotulo_tab_checkin, key="tab_checkin", use_container_width=True):
                 st.session_state.aba_ativa = 'checkin'
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+        with col_e:
+            is_evolucao = st.session_state.aba_ativa == 'evolucao'
+            st.markdown(f'<div class="{"btn-primary" if is_evolucao else ""}">', unsafe_allow_html=True)
+            if st.button("📈 Evolução", key="tab_evolucao", use_container_width=True):
+                st.session_state.aba_ativa = 'evolucao'
                 st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
 
@@ -3774,6 +4448,70 @@ else:
                         st.rerun()
                     except Exception as e:
                         st.error(f"Erro: {e}")
+
+        # ==========================================================
+        # ABA: EVOLUÇÃO
+        # ==========================================================
+        elif st.session_state.aba_ativa == 'evolucao':
+            st.markdown(
+                "<h2 style='font-family:Space Grotesk;font-size:1.8rem;font-weight:900;line-height:1;margin-bottom:16px;'>"
+                "SUA <span style='color:#F9C03D;'>EVOLUÇÃO</span></h2>",
+                unsafe_allow_html=True
+            )
+            render_graficos_evolucao(historico_geral, df_checkins_aluno, st.session_state.email, key_prefix="atleta")
+
+            st.divider()
+            st.markdown("##### 🏆 Recordes Pessoais (PRs)")
+            meus_regs = pd.DataFrame()
+            if not historico_geral.empty and {'email_aluno', 'exercicio', 'carga', 'data'}.issubset(historico_geral.columns):
+                meus_regs = historico_geral[historico_geral['email_aluno'] == st.session_state.email].copy()
+                meus_regs['carga_num'] = pd.to_numeric(meus_regs['carga'], errors='coerce')
+                meus_regs['data_dt'] = parse_data_br(meus_regs['data'])
+                meus_regs = meus_regs.dropna(subset=['carga_num', 'data_dt'])
+                meus_regs = meus_regs[meus_regs['carga_num'] > 0]
+
+            if meus_regs.empty:
+                st.info("Finalize treinos registrando suas cargas para acompanhar seus recordes aqui.")
+            else:
+                prs = (
+                    meus_regs.sort_values(['carga_num', 'data_dt'], ascending=[False, False])
+                    .drop_duplicates(subset=['exercicio'], keep='first')
+                    .sort_values('exercicio', key=lambda s: s.astype(str).str.lower())
+                )
+                linhas_pr_html = "".join(
+                    f"<div class='pr-row'>"
+                    f"<div><div class='pr-nome'>{html.escape(str(r['exercicio']))}</div>"
+                    f"<div class='pr-data'>{r['data_dt'].strftime('%d/%m/%Y')}</div></div>"
+                    f"<div class='pr-carga'>{_formatar_numero_br(r['carga_num'])} kg</div>"
+                    f"</div>"
+                    for _, r in prs.iterrows()
+                )
+                st.markdown(
+                    f"<div style='background:rgba(18,17,17,0.95);border:1px solid rgba(255,255,255,0.06);border-radius:14px;overflow:hidden;'>{linhas_pr_html}</div>",
+                    unsafe_allow_html=True
+                )
+
+                st.markdown("<br>", unsafe_allow_html=True)
+                st.markdown("##### 📋 Últimos treinos realizados")
+                meus_regs['data_dia'] = meus_regs['data_dt'].dt.date
+                if 'treino' not in meus_regs.columns:
+                    meus_regs['treino'] = 'Treino'
+                ultimas_sessoes = (
+                    meus_regs.groupby(['data_dia', 'treino'], as_index=False)
+                    .agg(Exercicios=('exercicio', 'count'), Carga_max=('carga_num', 'max'))
+                    .sort_values('data_dia', ascending=False)
+                    .head(10)
+                )
+                ultimas_sessoes['Data'] = pd.to_datetime(ultimas_sessoes['data_dia']).dt.strftime('%d/%m/%Y')
+                ultimas_sessoes['Carga máx.'] = ultimas_sessoes['Carga_max'].apply(lambda v: f"{_formatar_numero_br(v)} kg")
+                st.dataframe(
+                    ultimas_sessoes[['Data', 'treino', 'Exercicios', 'Carga máx.']].rename(columns={
+                        'treino': 'Treino',
+                        'Exercicios': 'Exercícios',
+                    }),
+                    hide_index=True,
+                    use_container_width=True
+                )
 
         # ==========================================================
         # ABA: TREINO
