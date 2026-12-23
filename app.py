@@ -671,10 +671,26 @@ def render_editor_protocolo(
 
     total_series_editor = int(pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0).sum()) if not linhas_atuais.empty else 0
     total_reps_editor = int((pd.to_numeric(linhas_atuais['series'], errors='coerce').fillna(0) * pd.to_numeric(linhas_atuais['reps'], errors='coerce').fillna(0)).sum()) if not linhas_atuais.empty else 0
-    st.caption(
-        f'{len(linhas_atuais)} exercício(s) · {total_series_editor} séries · {total_reps_editor} reps · '
-        'Edite direto na tabela ou apague linhas pelo ícone de lixeira.'
-    )
+    st.caption(f'{len(linhas_atuais)} exercício(s) · {total_series_editor} séries · {total_reps_editor} reps · Edite direto na tabela ou remova abaixo.')
+
+    if not linhas_atuais.empty:
+        col_rem_ex, col_rem_btn = st.columns([3, 1])
+        with col_rem_ex:
+            idx_remover = st.selectbox(
+                'Remover exercício do treino',
+                list(range(len(linhas_atuais))),
+                format_func=lambda i: f"{int(linhas_atuais.iloc[i]['ordem'])}. {linhas_atuais.iloc[i]['exercicio']}",
+                key=f'remover_exercicio_{email_vinculado}_{versao_montador}'
+            )
+        with col_rem_btn:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button('🗑️ Remover', key=f'btn_remover_exercicio_{email_vinculado}', use_container_width=True):
+                linhas_restantes = linhas_atuais.drop(index=linhas_atuais.index[idx_remover]).reset_index(drop=True)
+                linhas_restantes['ordem'] = range(1, len(linhas_restantes) + 1)
+                st.session_state.montador_treino_nome = nome_treino_editor.strip()
+                st.session_state.montador_linhas = linhas_restantes
+                st.session_state.montador_versao = int(versao_montador) + 1
+                st.rerun()
 
     publicar_treino = st.button(
         '✅ Publicar treino para o aluno',
