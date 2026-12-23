@@ -2449,8 +2449,31 @@ def gerar_relatorio_mensal_pdf(nome_aluno, email_aluno, periodo_ref, df_treinos_
     return buffer.getvalue()
 
 
-def formatar_link_whatsapp(numero: str, mensagem: str) -> str:
-    digitos = re.sub(r"\D", "", str(numero or ""))
+def normalizar_whatsapp(valor) -> str:
+    if valor is None or pd.isna(valor):
+        return ""
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        try:
+            return str(int(round(float(valor))))
+        except Exception:
+            pass
+    texto = str(valor).strip()
+    if texto.lower() in ("", "nan", "none"):
+        return ""
+    if re.fullmatch(r"\d+\.0+", texto):
+        texto = texto.split(".")[0]
+    else:
+        try:
+            if "e+" in texto.lower():
+                texto = str(int(round(float(texto))))
+        except Exception:
+            pass
+        texto = re.sub(r"\.0+$", "", texto)
+    return re.sub(r"\D", "", texto)
+
+
+def formatar_link_whatsapp(numero, mensagem: str) -> str:
+    digitos = normalizar_whatsapp(numero)
     if digitos.startswith("0") and len(digitos) in (11, 12):
         digitos = digitos.lstrip("0")
     if len(digitos) in (10, 11):
@@ -3258,7 +3281,7 @@ else:
                                 "valor": float(novo_aluno_valor),
                                 "vencimento": int(novo_aluno_vencimento),
                                 "chave_pix": nova_chave_pix.strip(),
-                                "whatsapp": novo_aluno_whatsapp.strip(),
+                                "whatsapp": normalizar_whatsapp(novo_aluno_whatsapp),
                                 "acesso_ativo": "ativo",
                                 "treinos_semanais": 0,
                             })
@@ -3500,8 +3523,7 @@ else:
                 venc_cad_atual = max(1, min(31, int(venc_cad_num))) if pd.notna(venc_cad_num) else 10
                 pix_bruto = linha_cad.get('chave_pix', '')
                 pix_cad_atual = '' if pd.isna(pix_bruto) or str(pix_bruto).strip().lower() in ('nan', 'none') else str(pix_bruto).strip()
-                wpp_bruto = linha_cad.get('whatsapp', '')
-                wpp_cad_atual = '' if pd.isna(wpp_bruto) or str(wpp_bruto).strip().lower() in ('nan', 'none') else str(wpp_bruto).strip()
+                wpp_cad_atual = normalizar_whatsapp(linha_cad.get('whatsapp', ''))
 
                 with st.form(f"form_editar_cadastro_{email_vinculado}"):
                     edit_nome = st.text_input("Nome completo", value=nome_sel)
@@ -3543,7 +3565,7 @@ else:
                                 df_usuarios_edit.loc[mascara_cad, 'valor'] = float(edit_valor)
                                 df_usuarios_edit.loc[mascara_cad, 'vencimento'] = int(edit_venc)
                                 df_usuarios_edit.loc[mascara_cad, 'chave_pix'] = edit_pix.strip()
-                                df_usuarios_edit.loc[mascara_cad, 'whatsapp'] = edit_whatsapp.strip()
+                                df_usuarios_edit.loc[mascara_cad, 'whatsapp'] = normalizar_whatsapp(edit_whatsapp)
                                 if nova_senha_limpa:
                                     df_usuarios_edit.loc[mascara_cad, 'senha'] = nova_senha_limpa
                                 conn.update(worksheet='usuarios', data=df_usuarios_edit)
