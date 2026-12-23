@@ -3639,7 +3639,7 @@ else:
                     )
                     msg_checkin = (
                         f"Fala {primeiro_nome_wpp}! Tudo certo? Não esquece de responder o check-in da semana no app "
-                        "para eu analisar sua evolução e ajustar os treinos 💪"
+                        "para eu analisar sua evolução e ajustar os treinos 💪🏼"
                     )
                     link_cobranca = formatar_link_whatsapp(wpp_cad_atual, msg_cobranca)
                     link_checkin = formatar_link_whatsapp(wpp_cad_atual, msg_checkin)
