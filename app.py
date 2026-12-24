@@ -1,10 +1,9 @@
-﻿import os
+import os
 import sys
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
 import pandas as pd
 from datetime import datetime, timedelta, date
-import plotly.express as px
 import time
 import base64
 import json
@@ -454,154 +453,6 @@ def alerta_checkin_aluno(email_aluno: str, df_checkins: pd.DataFrame) -> dict:
         return {"nivel": 1, "rotulo": "🟡 Atenção", "detalhe": ", ".join(motivos)}
 
     return {"nivel": 0, "rotulo": "🟢 Normal", "detalhe": ""}
-
-
-def _estilizar_grafico_jv(fig, titulo_y: str = "", tipo: str = "line"):
-    fig.update_layout(
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(18,17,17,0.85)",
-        font=dict(color="#cccccc", family="Inter, sans-serif", size=12),
-        margin=dict(l=12, r=12, t=24, b=12),
-        height=260,
-        xaxis=dict(title="", gridcolor="rgba(255,255,255,0.06)", showline=False),
-        yaxis=dict(title=titulo_y, gridcolor="rgba(255,255,255,0.06)", showline=False),
-        hovermode="x unified",
-    )
-    if tipo == "bar":
-        fig.update_traces(marker_color="#F9C03D", marker_line_width=0)
-    else:
-        fig.update_traces(line=dict(color="#F9C03D", width=2.5), marker=dict(color="#F9C03D", size=7))
-    return fig
-
-
-def render_graficos_evolucao(
-    df_treinos_hist: pd.DataFrame,
-    df_checkins_hist: pd.DataFrame,
-    email_aluno: str,
-    key_prefix: str,
-    meta_semanal: int = 0,
-):
-    """Renderiza gráficos de carga por exercício, peso corporal e consistência semanal."""
-    email_norm = str(email_aluno or "").strip().lower()
-    df_hist_aluno = pd.DataFrame()
-    if df_treinos_hist is not None and not df_treinos_hist.empty and {"email_aluno", "data"}.issubset(df_treinos_hist.columns):
-        df_hist_aluno = df_treinos_hist.copy()
-        df_hist_aluno["email_aluno"] = df_hist_aluno["email_aluno"].astype(str).str.strip().str.lower()
-        df_hist_aluno = df_hist_aluno[df_hist_aluno["email_aluno"] == email_norm].copy()
-        df_hist_aluno["data_dt"] = parse_data_br(df_hist_aluno["data"])
-        df_hist_aluno = df_hist_aluno.dropna(subset=["data_dt"]).sort_values("data_dt")
-
-    col_g1, col_g2 = st.columns(2)
-
-    with col_g1:
-        st.markdown("**🏋️ Progressão de carga**")
-        df_ex = pd.DataFrame()
-        if not df_hist_aluno.empty and {"exercicio", "carga"}.issubset(df_hist_aluno.columns):
-            df_ex = df_hist_aluno.copy()
-            df_ex["carga_num"] = pd.to_numeric(df_ex["carga"], errors="coerce")
-            df_ex["exercicio"] = df_ex["exercicio"].fillna("").astype(str).str.strip()
-            if "treino" not in df_ex.columns:
-                df_ex["treino"] = ""
-            df_ex["treino"] = df_ex["treino"].fillna("").astype(str).str.strip()
-            df_ex.loc[df_ex["treino"].isin(["", "nan", "none"]), "treino"] = "Outros"
-            df_ex = df_ex.dropna(subset=["carga_num"])
-            df_ex = df_ex[(df_ex["exercicio"] != "") & (df_ex["carga_num"] > 0)].sort_values("data_dt")
-
-        if df_ex.empty:
-            st.info("Ainda não há registros de carga suficientes para gerar o gráfico.")
-        else:
-            treinos_disponiveis = sorted(df_ex["treino"].unique().tolist(), key=str.lower)
-            opcoes_treino = (["Todos os treinos"] + treinos_disponiveis) if len(treinos_disponiveis) > 1 else treinos_disponiveis
-            treino_sel = st.selectbox(
-                "Treino",
-                opcoes_treino,
-                key=f"graf_treino_{key_prefix}_{email_norm}"
-            )
-            df_ex_filtrado = df_ex if treino_sel == "Todos os treinos" else df_ex[df_ex["treino"] == treino_sel]
-            contagem_ex = df_ex_filtrado["exercicio"].value_counts()
-            opcoes_ex = contagem_ex.index.tolist()
-            ex_sel = st.selectbox(
-                "Exercício",
-                opcoes_ex,
-                key=f"graf_ex_{key_prefix}_{email_norm}_{treino_sel}"
-            )
-            serie_ex = df_ex_filtrado[df_ex_filtrado["exercicio"] == ex_sel].copy()
-            serie_ex["Data"] = serie_ex["data_dt"].dt.strftime("%d/%m/%Y")
-            fig_ex = px.line(
-                serie_ex,
-                x="data_dt",
-                y="carga_num",
-                markers=True,
-                hover_data={"Data": True, "treino": True, "data_dt": False, "carga_num": ":.1f"},
-                labels={"carga_num": "Carga (kg)", "treino": "Treino"},
-            )
-            st.plotly_chart(_estilizar_grafico_jv(fig_ex, "Carga (kg)"), use_container_width=True)
-
-    with col_g2:
-        st.markdown("**⚖️ Evolução de peso corporal**")
-        df_peso = pd.DataFrame()
-        if df_checkins_hist is not None and not df_checkins_hist.empty and {"email", "data", "peso"}.issubset(df_checkins_hist.columns):
-            df_peso = df_checkins_hist.copy()
-            df_peso["email"] = df_peso["email"].astype(str).str.strip().str.lower()
-            df_peso = df_peso[df_peso["email"] == email_norm].copy()
-            df_peso["data_dt"] = parse_data_br(df_peso["data"])
-            df_peso["peso_num"] = pd.to_numeric(df_peso["peso"], errors="coerce")
-            df_peso = df_peso.dropna(subset=["data_dt", "peso_num"])
-            df_peso = df_peso[df_peso["peso_num"] > 0].sort_values("data_dt")
-
-        if df_peso.empty:
-            st.info("Ainda não há pesos registrados nos check-ins.")
-        else:
-            df_peso["Data"] = df_peso["data_dt"].dt.strftime("%d/%m/%Y")
-            fig_peso = px.line(
-                df_peso,
-                x="data_dt",
-                y="peso_num",
-                markers=True,
-                hover_data={"Data": True, "data_dt": False, "peso_num": ":.1f"},
-                labels={"peso_num": "Peso (kg)"},
-            )
-            st.plotly_chart(_estilizar_grafico_jv(fig_peso, "Peso (kg)"), use_container_width=True)
-
-    st.markdown("**📅 Consistência semanal (últimas semanas)**")
-    if df_hist_aluno.empty:
-        st.info("Ainda não há sessões registradas para exibir a consistência semanal.")
-    else:
-        df_sem = df_hist_aluno.copy()
-        df_sem["data_dia"] = df_sem["data_dt"].dt.date
-        df_sem["semana_inicio"] = df_sem["data_dia"].apply(lambda d: d - timedelta(days=d.weekday()))
-        if "treino" in df_sem.columns:
-            df_sem["treino_chave"] = df_sem["treino"].fillna("").astype(str).str.strip()
-            consistencia = (
-                df_sem.groupby("semana_inicio", as_index=False)
-                .apply(lambda g: g[["data_dia", "treino_chave"]].drop_duplicates().shape[0], include_groups=False)
-            )
-            consistencia.columns = ["semana_inicio", "Sessoes"]
-        else:
-            consistencia = (
-                df_sem.groupby("semana_inicio", as_index=False)["data_dia"]
-                .nunique()
-                .rename(columns={"data_dia": "Sessoes"})
-            )
-        consistencia = consistencia.sort_values("semana_inicio").tail(12).copy()
-        consistencia["Semana"] = pd.to_datetime(consistencia["semana_inicio"]).dt.strftime("%d/%m")
-        fig_sem = px.bar(
-            consistencia,
-            x="Semana",
-            y="Sessoes",
-            labels={"Sessoes": "Sessões", "Semana": "Semana (início)"},
-        )
-        fig_sem = _estilizar_grafico_jv(fig_sem, "Sessões", tipo="bar")
-        fig_sem.update_yaxes(dtick=1)
-        if int(meta_semanal or 0) > 0:
-            fig_sem.add_hline(
-                y=int(meta_semanal),
-                line_dash="dash",
-                line_color="#7bd88f",
-                annotation_text=f"Meta: {int(meta_semanal)}/sem",
-                annotation_position="top right",
-            )
-        st.plotly_chart(fig_sem, use_container_width=True)
 
 
 # --- 8. CSS GLOBAL ---
@@ -1783,10 +1634,6 @@ else:
                 cal_html += "</div></div>"
                 st.markdown(cal_html, unsafe_allow_html=True)
 
-            st.markdown("### 📈 Evolução de Cargas e Peso")
-            df_ci_coach_graf = carregar_checkins_seguro()
-            render_graficos_evolucao(df_coach, df_ci_coach_graf, email_vinculado, key_prefix="coach", meta_semanal=meta_atual)
-
             st.markdown("### 💬 Últimos treinos e comentários")
             if df_aluno.empty:
                 st.info(f"{nome_sel} ainda não possui treinos registrados.")
@@ -2509,13 +2356,6 @@ else:
                 "SUA <span style='color:#F9C03D;'>EVOLUÇÃO</span></h2>",
                 unsafe_allow_html=True
             )
-            try:
-                meta_atleta = int(float(linha_perfil.iloc[0].get('treinos_semanais', 0) or 0)) if not linha_perfil.empty else 0
-            except Exception:
-                meta_atleta = 0
-            render_graficos_evolucao(historico_geral, df_checkins_aluno, st.session_state.email, key_prefix="atleta", meta_semanal=meta_atleta)
-
-            st.divider()
             st.markdown("##### 🏆 Recordes Pessoais (PRs)")
             meus_regs = pd.DataFrame()
             if not historico_geral.empty and {'email_aluno', 'exercicio', 'carga', 'data'}.issubset(historico_geral.columns):
@@ -3081,6 +2921,8 @@ else:
                             )
 
                         timer_id = f"timer_{idx_atual}"
+                        timer_storage_key = f"jv_timer_{st.session_state.email}_{selecao_treino}_{idx_atual}"
+                        timer_storage_js = json.dumps(timer_storage_key)
                         st.components.v1.html(f"""
                             <style>
                                 * {{ box-sizing: border-box; }}
@@ -3109,8 +2951,9 @@ else:
                                     font-size: 20px;
                                     font-weight: 800;
                                     line-height: 1;
+                                    font-variant-numeric: tabular-nums;
                                 }}
-                                .timer-grid {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }}
+                                .timer-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }}
                                 .timer-btn {{
                                     min-height: 36px;
                                     border: 1px solid rgba(249,192,61,.42);
@@ -3128,6 +2971,12 @@ else:
                                     outline: none;
                                 }}
                                 .timer-btn:active {{ transform: scale(.97); }}
+                                .timer-free {{
+                                    border-color: rgba(123,216,143,.42);
+                                    background: rgba(123,216,143,.08);
+                                    color: #7bd88f;
+                                }}
+                                .timer-free:hover, .timer-free:focus {{ background: #7bd88f; color: #111; }}
                                 .timer-stop {{
                                     border-color: rgba(255,255,255,.15);
                                     background: #202020;
@@ -3141,46 +2990,113 @@ else:
                                     <span id="{timer_id}_display" class="timer-display">00:00</span>
                                 </div>
                                 <div class="timer-grid">
-                                    <button class="timer-btn" onclick="startTimer(30)">30s</button>
-                                    <button class="timer-btn" onclick="startTimer(60)">60s</button>
-                                    <button class="timer-btn" onclick="startTimer(90)">90s</button>
-                                    <button class="timer-btn" onclick="startTimer(120)">120s</button>
-                                    <button class="timer-btn timer-stop" onclick="stopTimer()">Parar</button>
+                                    <button class="timer-btn" onclick="startCountdown(30)">30s</button>
+                                    <button class="timer-btn" onclick="startCountdown(60)">60s</button>
+                                    <button class="timer-btn" onclick="startCountdown(90)">90s</button>
+                                    <button class="timer-btn" onclick="startCountdown(120)">120s</button>
+                                    <button class="timer-btn timer-free" onclick="startStopwatch()">Livre</button>
+                                    <button class="timer-btn timer-stop" onclick="stopTimer(true)">Parar</button>
                                 </div>
                             </div>
                             <script>
-                                let intervalId = null;
-                                let remaining = 0;
+                                const storageKey = {timer_storage_js};
                                 const display = document.getElementById('{timer_id}_display');
-                                function renderTimer() {{
-                                    const min = String(Math.floor(remaining / 60)).padStart(2, '0');
-                                    const sec = String(remaining % 60).padStart(2, '0');
-                                    display.textContent = `${{min}}:${{sec}}`;
+                                let intervalId = null;
+
+                                function formatSeconds(totalSec) {{
+                                    const safe = Math.max(0, Math.floor(totalSec));
+                                    const min = String(Math.floor(safe / 60)).padStart(2, '0');
+                                    const sec = String(safe % 60).padStart(2, '0');
+                                    return `${{min}}:${{sec}}`;
                                 }}
-                                function stopTimer() {{
+
+                                function playChime() {{
+                                    try {{
+                                        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                                        if (!AudioCtx) return;
+                                        const ctx = new AudioCtx();
+                                        [0, 0.18].forEach((delay) => {{
+                                            const osc = ctx.createOscillator();
+                                            const gain = ctx.createGain();
+                                            osc.type = 'sine';
+                                            osc.frequency.value = 880;
+                                            gain.gain.setValueAtTime(0.14, ctx.currentTime + delay);
+                                            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + 0.14);
+                                            osc.connect(gain);
+                                            gain.connect(ctx.destination);
+                                            osc.start(ctx.currentTime + delay);
+                                            osc.stop(ctx.currentTime + delay + 0.14);
+                                        }});
+                                    }} catch (e) {{}}
+                                }}
+
+                                function saveState(state) {{
+                                    try {{
+                                        if (state) localStorage.setItem(storageKey, JSON.stringify(state));
+                                        else localStorage.removeItem(storageKey);
+                                    }} catch (e) {{}}
+                                }}
+
+                                function loadState() {{
+                                    try {{
+                                        const raw = localStorage.getItem(storageKey);
+                                        return raw ? JSON.parse(raw) : null;
+                                    }} catch (e) {{ return null; }}
+                                }}
+
+                                function stopTimer(resetDisplay) {{
                                     if (intervalId) clearInterval(intervalId);
                                     intervalId = null;
+                                    saveState(null);
+                                    if (resetDisplay) {{
+                                        display.style.fontSize = '20px';
+                                        display.style.color = '#f9c03d';
+                                        display.textContent = '00:00';
+                                    }}
                                 }}
-                                function startTimer(seconds) {{
-                                    stopTimer();
-                                    remaining = seconds;
-                                    display.style.fontSize = '20px';
-                                    display.style.color = '#f9c03d';
-                                    renderTimer();
-                                    intervalId = setInterval(() => {{
-                                        remaining -= 1;
-                                        renderTimer();
+
+                                function tick(state) {{
+                                    if (state.mode === 'countdown') {{
+                                        const remaining = Math.ceil((state.targetAt - Date.now()) / 1000);
                                         if (remaining <= 0) {{
-                                            stopTimer();
+                                            stopTimer(false);
                                             display.textContent = 'CONCLUÍDO!';
                                             display.style.fontSize = '15px';
                                             display.style.color = '#7bd88f';
+                                            playChime();
                                             if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+                                            return;
                                         }}
-                                    }}, 1000);
+                                        display.style.fontSize = '20px';
+                                        display.style.color = '#f9c03d';
+                                        display.textContent = formatSeconds(remaining);
+                                    }} else if (state.mode === 'stopwatch') {{
+                                        const elapsed = Math.floor((Date.now() - state.startedAt) / 1000);
+                                        display.style.fontSize = '20px';
+                                        display.style.color = '#7bd88f';
+                                        display.textContent = formatSeconds(elapsed);
+                                    }}
                                 }}
+
+                                function runState(state) {{
+                                    if (intervalId) clearInterval(intervalId);
+                                    saveState(state);
+                                    tick(state);
+                                    intervalId = setInterval(() => tick(state), 250);
+                                }}
+
+                                function startCountdown(seconds) {{
+                                    runState({{ mode: 'countdown', targetAt: Date.now() + seconds * 1000 }});
+                                }}
+
+                                function startStopwatch() {{
+                                    runState({{ mode: 'stopwatch', startedAt: Date.now() }});
+                                }}
+
+                                const saved = loadState();
+                                if (saved) runState(saved);
                             </script>
-                        """, height=102)
+                        """, height=142)
 
                         concluidos_ao_finalizar = set(st.session_state.exercicios_concluidos) | {idx_atual}
                         pendentes = [i for i in range(total_ex) if i not in concluidos_ao_finalizar]
