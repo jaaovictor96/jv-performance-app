@@ -55,6 +55,10 @@ from montador import (
     render_aba_modelos_treino,
     render_editor_protocolo,
 )
+from dieta import (
+    render_aba_dieta_aluno,
+    render_secao_dieta_coach,
+)
 
 # --- 1. CONFIGURAÇÃO ---
 st.set_page_config(page_title="JV PERFORMANCE", page_icon="💪", layout="centered")
@@ -788,6 +792,7 @@ st.markdown(f"""
     .record-badge span {{ color: #888; font-size: 11px; font-weight: 400; }}
 
     .stat-row {{ display: flex; gap: 8px; margin: 16px 0; }}
+    .stat-row-4 {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 16px 0; }}
     .stat-box {{
         flex: 1; background: rgba(20,19,19,0.95); border-radius: 14px;
         padding: 16px 10px; text-align: center;
@@ -882,6 +887,11 @@ st.markdown(f"""
         .stat-row {{
             display: grid !important;
             grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 6px !important;
+        }}
+        .stat-row-4 {{
+            display: grid !important;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 6px !important;
         }}
         .stat-box {{
@@ -1833,6 +1843,16 @@ else:
                     st.warning(f"Não foi possível carregar o protocolo de treino: {e}")
 
             st.divider()
+            render_secao_dieta_coach(
+                email_vinculado,
+                nome_sel,
+                df_alunos_coach,
+                conn,
+                ler_sem_cache,
+                ler_planilha.clear,
+            )
+
+            st.divider()
             st.markdown("### 📋 Histórico de Check-ins")
             try:
                 df_ci = ler_sem_cache("checkins")
@@ -2194,8 +2214,8 @@ else:
         df_checkins_aluno = carregar_checkins_seguro()
         info_checkin_aluno = status_checkin_semanal(st.session_state.email, df_checkins_aluno)
 
-        # ---- ABAS: TREINO | CHECK-IN | EVOLUÇÃO ----
-        if st.session_state.aba_ativa not in ('treino', 'checkin', 'evolucao'):
+        # ---- ABAS: TREINO | DIETA | CHECK-IN | EVOLUÇÃO ----
+        if st.session_state.aba_ativa not in ('treino', 'dieta', 'checkin', 'evolucao'):
             st.session_state.aba_ativa = 'treino'
 
         if info_checkin_aluno['pendente_aviso'] and st.session_state.aba_ativa != 'checkin':
@@ -2217,12 +2237,19 @@ else:
                 st.session_state.aba_ativa = 'checkin'
                 st.rerun()
 
-        col_t, col_c, col_e = st.columns(3)
+        col_t, col_d, col_c, col_e = st.columns(4)
         with col_t:
             is_treino = st.session_state.aba_ativa == 'treino'
             st.markdown(f'<div class="{"btn-primary" if is_treino else ""}">', unsafe_allow_html=True)
             if st.button("🏋️ Treino", key="tab_treino", use_container_width=True):
                 st.session_state.aba_ativa = 'treino'
+                st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
+        with col_d:
+            is_dieta = st.session_state.aba_ativa == 'dieta'
+            st.markdown(f'<div class="{"btn-primary" if is_dieta else ""}">', unsafe_allow_html=True)
+            if st.button("🥗 Dieta", key="tab_dieta", use_container_width=True):
+                st.session_state.aba_ativa = 'dieta'
                 st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
         with col_c:
@@ -2244,9 +2271,15 @@ else:
         st.markdown('---')
 
         # ==========================================================
+        # ABA: DIETA
+        # ==========================================================
+        if st.session_state.aba_ativa == 'dieta':
+            render_aba_dieta_aluno(st.session_state.email, ler_sem_cache)
+
+        # ==========================================================
         # ABA: CHECK-IN
         # ==========================================================
-        if st.session_state.aba_ativa == 'checkin':
+        elif st.session_state.aba_ativa == 'checkin':
             st.markdown(
                 "<h2 style='font-family:Space Grotesk;font-size:1.8rem;font-weight:900;line-height:1;margin-bottom:16px;'>"
                 "<span style='color:#F9C03D;'>CHECK-IN</span></h2>",
