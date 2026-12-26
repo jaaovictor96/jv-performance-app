@@ -1,4 +1,4 @@
-import os
+﻿import os
 import sys
 import streamlit as st
 from streamlit_gsheets import GSheetsConnection
@@ -147,18 +147,56 @@ EMAIL_COACH = "jaaovictor96@gmail.com"
 conn = st.connection("gsheets", type=GSheetsConnection, ttl=3600)
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def ler_planilha(worksheet: str):
-    # Falhas pontuais do Google Sheets são comuns; tenta novamente antes de propagar o erro.
+def _erro_aba_inexistente(exc) -> bool:
+    if erro_quota_google(exc):
+        return False
+    partes = [f"{type(exc).__name__} {exc}"]
+    causa = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if causa is not None:
+        if erro_quota_google(causa):
+            return False
+        partes.append(f"{type(causa).__name__} {causa}")
+    mensagem = " ".join(partes).lower()
+    if "permission" in mensagem or "403" in mensagem or "unauthorized" in mensagem:
+        return False
+    return any(
+        trecho in mensagem
+        for trecho in (
+            "worksheetnotfound",
+            "unable to parse range",
+            "does not exist",
+            "not found",
+            "invalid_argument",
+            "no worksheet",
+        )
+    )
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _ler_planilha_interna(worksheet: str):
+    # Abas opcionais ainda não criadas retornam None imediatamente e ficam em cache
+    # até o próximo salvar/limpar cache, evitando novas chamadas e esperas a cada clique.
     ultimo_erro = None
     for tentativa in range(3):
         try:
             return conn.read(worksheet=worksheet, ttl=0)
         except Exception as erro:
+            if _erro_aba_inexistente(erro):
+                return None
             ultimo_erro = erro
             if tentativa < 2:
-                time.sleep(0.8 * (tentativa + 1))
+                time.sleep(0.5 * (tentativa + 1))
     raise ultimo_erro
+
+
+def ler_planilha(worksheet: str):
+    resultado = _ler_planilha_interna(worksheet)
+    if resultado is None:
+        raise ValueError(f"Aba '{worksheet}' não encontrada na planilha.")
+    return resultado
+
+
+ler_planilha.clear = _ler_planilha_interna.clear
 
 def ler_sem_cache(worksheet: str):
     # Mantido por compatibilidade: todas as seções compartilham a mesma leitura.

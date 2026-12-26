@@ -839,8 +839,6 @@ def render_secao_dieta_coach(
 
     try:
         df_todos_planos = normalizar_dieta_df(ler_aba_opcional(ABA_DIETA_PLANOS, COLUNAS_DIETA_PLANOS, ler_sem_cache))
-        df_extras = ler_aba_opcional(ABA_ALIMENTOS_EXTRAS, COLUNAS_ALIMENTOS_EXTRAS, ler_sem_cache)
-        df_taco = carregar_tabela_alimentos(df_extras)
         df_aluno = df_todos_planos[df_todos_planos["email_aluno"] == email_vinculado].copy()
 
         if df_aluno.empty:
@@ -905,7 +903,15 @@ def render_secao_dieta_coach(
                 st.session_state[chave_extras] = not aberto_ex
                 st.rerun()
 
-        if st.session_state.get(chave_extras, False):
+        extras_abertos = st.session_state.get(chave_extras, False)
+        editor_aberto = st.session_state.get(chave_editar, False)
+        df_extras = None
+        df_taco = None
+        if extras_abertos or editor_aberto:
+            df_extras = ler_aba_opcional(ABA_ALIMENTOS_EXTRAS, COLUNAS_ALIMENTOS_EXTRAS, ler_sem_cache)
+            df_taco = carregar_tabela_alimentos(df_extras)
+
+        if extras_abertos:
             df_modelos = ler_aba_opcional(ABA_DIETA_MODELOS, COLUNAS_DIETA_MODELOS, ler_sem_cache)
             tab_mod, tab_cop, tab_taco = st.tabs(["Modelos", "Copiar de aluno", "Tabela TACO & Alimentos"])
             with tab_mod:
@@ -919,7 +925,7 @@ def render_secao_dieta_coach(
             with tab_taco:
                 _render_aba_tabela_taco(df_taco, df_extras, email_vinculado, conn, ler_sem_cache, limpar_cache)
 
-        if st.session_state.get(chave_editar, False):
+        if editor_aberto:
             if st.session_state.get("dieta_editor_email") != email_vinculado:
                 _carregar_editor_para_aluno(email_vinculado, df_aluno)
             st.divider()
