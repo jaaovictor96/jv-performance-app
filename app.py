@@ -1406,45 +1406,654 @@ else:
                 st.stop()
             nome_sel = str(nome_aluno_sidebar)
             email_vinculado = aluno_selecionado['email'].iloc[0]
-            st.markdown(f"### 👤 Detalhe de {html.escape(nome_sel)}")
+            linha_cad = aluno_selecionado.iloc[0]
+            acesso_atual = acesso_aluno_ativo(linha_cad.get('acesso_ativo', True))
+            valor_cad_num = pd.to_numeric(linha_cad.get('valor', 0), errors='coerce')
+            valor_cad_atual = float(valor_cad_num) if pd.notna(valor_cad_num) else 0.0
+            venc_cad_num = pd.to_numeric(linha_cad.get('vencimento', 10), errors='coerce')
+            venc_cad_atual = max(1, min(31, int(venc_cad_num))) if pd.notna(venc_cad_num) else 10
+            pix_cad_atual = normalizar_chave_pix(linha_cad.get('chave_pix', ''))
+            wpp_cad_atual = normalizar_whatsapp(linha_cad.get('whatsapp', ''))
 
-            with st.expander("Acesso ao aplicativo", expanded=False):
-                acesso_atual = acesso_aluno_ativo(aluno_selecionado.iloc[0].get('acesso_ativo', True))
-                acesso_desejado = st.checkbox(
-                    "Acesso ativo",
-                    value=acesso_atual,
-                    key=f"acesso_ativo_{email_vinculado}"
-                )
-                if st.button("Atualizar acesso", key=f"atualizar_acesso_{email_vinculado}", use_container_width=True):
-                    try:
-                        df_usuarios_acesso = df_usuarios.copy()
-                        if 'acesso_ativo' not in df_usuarios_acesso.columns:
-                            df_usuarios_acesso['acesso_ativo'] = ''
-                        # A planilha pode trazer a coluna inteira como float por estar vazia.
-                        df_usuarios_acesso['acesso_ativo'] = df_usuarios_acesso['acesso_ativo'].astype('object')
-                        mascara_acesso = (
-                            df_usuarios_acesso['email'].astype(str).str.strip().str.lower() == email_vinculado
-                        )
-                        df_usuarios_acesso.loc[mascara_acesso, 'acesso_ativo'] = (
-                            'ativo' if acesso_desejado else 'inativo'
-                        )
-                        conn.update(worksheet='usuarios', data=df_usuarios_acesso)
-                        ler_planilha.clear()
-                        status_acesso = 'ativado' if acesso_desejado else 'desativado'
-                        st.success(f'Acesso de {nome_sel} {status_acesso} com sucesso.')
+            # Filtro em memória dos treinos do aluno (reaproveitado em Resumo, Treino e Relatório)
+            if not df_coach.empty and 'email_aluno' in df_coach.columns:
+                df_coach['email_aluno'] = df_coach['email_aluno'].astype(str).str.strip().str.lower()
+                df_aluno = df_coach[df_coach['email_aluno'] == email_vinculado].copy()
+            else:
+                df_aluno = pd.DataFrame()
+
+            if not df_aluno.empty and 'data' in df_aluno.columns:
+                df_aluno['data'] = parse_data_br(df_aluno['data'])
+                df_aluno = df_aluno.dropna(subset=['data'])
+                if not df_aluno.empty:
+                    df_aluno['data_dia'] = df_aluno['data'].dt.date
+                    df_aluno['data_display'] = df_aluno['data'].dt.strftime('%d/%m/%Y')
+
+            if df_aluno.empty:
+                meses_disponiveis = [pd.Period(agora_brasilia().date(), freq='M')]
+            else:
+                meses_disponiveis = sorted(df_aluno['data'].dt.to_period('M').unique(), reverse=True)
+
+            # Cabeçalho compacto acima das abas: Nome + Status rápido + WhatsApp direto
+            badge_acesso = "🟢 Ativo" if acesso_atual else "🔴 Acesso inativo"
+            try:
+                info_pag_cab = status_pagamento_aluno(linha_cad, carregar_pagamentos_seguro())
+                if info_pag_cab['pago']:
+                    badge_pag = f"🟢 {info_pag_cab['status']}"
+                elif info_pag_cab['dias'] is None:
+                    badge_pag = "⚪ Sem vencimento"
+                elif info_pag_cab['dias'] < 0:
+                    badge_pag = f"🔴 {info_pag_cab['status']}"
+                elif info_pag_cab['dias'] <= 5:
+                    badge_pag = f"🟡 {info_pag_cab['status']}"
+                else:
+                    badge_pag = f"⚪ {info_pag_cab['status']}"
+            except Exception:
+                badge_pag = ""
+
+            badge_ultimo = (
+                f" · Último treino: {df_aluno['data_dia'].max().strftime('%d/%m/%Y')}"
+                if not df_aluno.empty and 'data_dia' in df_aluno.columns
+                else ""
+            )
+            subtitulo_status = f"{badge_acesso}" + (f" · {badge_pag}" if badge_pag else "") + badge_ultimo
+
+            col_cab_info, col_cab_wpp = st.columns([3, 1.2])
+            with col_cab_info:
+                st.markdown(f"### 👤 {html.escape(nome_sel)}")
+                st.caption(subtitulo_status)
+            with col_cab_wpp:
+                if wpp_cad_atual:
+                    primeiro_nome_cab = nome_sel.split()[0] if nome_sel.split() else "atleta"
+                    link_wpp_direto = formatar_link_whatsapp(
+                        wpp_cad_atual, f"Olá {primeiro_nome_cab}, tudo bem?"
+                    )
+                    if link_wpp_direto:
+                        st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+                        st.link_button("💬 WhatsApp", link_wpp_direto, use_container_width=True)
+
+            # Navegação em 5 abas controladas por estado (preservada ao salvar e ao trocar de aluno)
+            abas_coach_def = [
+                ("resumo", "📊 Resumo"),
+                ("treino", "🏋️ Treino"),
+                ("dieta", "🥗 Dieta"),
+                ("checkins", "📝 Check-ins"),
+                ("cadastro", "💳 Cadastro"),
+            ]
+            chaves_validas_coach = [c for c, _ in abas_coach_def]
+            if st.session_state.get("aba_coach_aluno") not in chaves_validas_coach:
+                st.session_state.aba_coach_aluno = "resumo"
+
+            cols_aba_coach = st.columns(len(abas_coach_def))
+            for col_btn, (chave_aba, rotulo_aba) in zip(cols_aba_coach, abas_coach_def):
+                with col_btn:
+                    ativa = st.session_state.aba_coach_aluno == chave_aba
+                    st.markdown(f'<div class="{"btn-primary" if ativa else ""}">', unsafe_allow_html=True)
+                    if st.button(rotulo_aba, key=f"coach_tab_{chave_aba}", use_container_width=True):
+                        st.session_state.aba_coach_aluno = chave_aba
                         st.rerun()
-                    except Exception as e:
-                        st.error(f'Não foi possível atualizar o acesso: {e}')
+                    st.markdown('</div>', unsafe_allow_html=True)
 
-            with st.expander("✏️ Editar cadastro, mensalidade e senha", expanded=False):
-                linha_cad = aluno_selecionado.iloc[0]
-                valor_cad_num = pd.to_numeric(linha_cad.get('valor', 0), errors='coerce')
-                valor_cad_atual = float(valor_cad_num) if pd.notna(valor_cad_num) else 0.0
-                venc_cad_num = pd.to_numeric(linha_cad.get('vencimento', 10), errors='coerce')
-                venc_cad_atual = max(1, min(31, int(venc_cad_num))) if pd.notna(venc_cad_num) else 10
-                pix_cad_atual = normalizar_chave_pix(linha_cad.get('chave_pix', ''))
-                wpp_cad_atual = normalizar_whatsapp(linha_cad.get('whatsapp', ''))
+            st.markdown("---")
+            aba_coach_atual = st.session_state.aba_coach_aluno
 
+            # ==========================================================
+            # ABA COACH 1: RESUMO (Recado, Meta, Calendário e Sessões)
+            # ==========================================================
+            if aba_coach_atual == "resumo":
+                with st.expander("📣 Recado no app e atalhos de WhatsApp", expanded=False):
+                    confirmacao_recado = st.session_state.pop('recado_coach_salvo', None)
+                    if confirmacao_recado:
+                        st.success(confirmacao_recado)
+                        st.toast('Recado atualizado!', icon='✅')
+                    msg_atual_raw = linha_cad.get('mensagem_coach', '')
+                    msg_atual = '' if pd.isna(msg_atual_raw) or str(msg_atual_raw).strip().lower() in ('nan', 'none') else str(msg_atual_raw).strip()
+                    novo_recado = st.text_area(
+                        "Mensagem que aparece em destaque quando o aluno abre o app",
+                        value=msg_atual,
+                        placeholder="Ex.: Parabéns pela evolução essa semana! Subi a carga do supino no Treino A.",
+                        key=f"recado_coach_input_{email_vinculado}"
+                    )
+                    col_env_rec, col_limp_rec = st.columns(2)
+                    with col_env_rec:
+                        enviar_recado = st.button(
+                            "📣 Enviar recado no app",
+                            key=f"btn_enviar_recado_{email_vinculado}",
+                            type="primary",
+                            use_container_width=True
+                        )
+                    with col_limp_rec:
+                        limpar_recado = st.button(
+                            "Limpar recado",
+                            key=f"btn_limpar_recado_{email_vinculado}",
+                            disabled=not bool(msg_atual),
+                            use_container_width=True
+                        )
+
+                    if enviar_recado or limpar_recado:
+                        texto_salvar_msg = "" if limpar_recado else novo_recado.strip()
+                        try:
+                            df_usuarios_msg = df_usuarios.copy()
+                            if 'mensagem_coach' not in df_usuarios_msg.columns:
+                                df_usuarios_msg['mensagem_coach'] = ''
+                            df_usuarios_msg['mensagem_coach'] = df_usuarios_msg['mensagem_coach'].astype('object')
+                            mask_msg = df_usuarios_msg['email'].astype(str).str.strip().str.lower() == email_vinculado
+                            if mask_msg.any():
+                                df_usuarios_msg.loc[mask_msg, 'mensagem_coach'] = texto_salvar_msg
+                                conn.update(worksheet='usuarios', data=df_usuarios_msg)
+                                ler_planilha.clear()
+                                st.session_state.recado_coach_salvo = (
+                                    "Recado removido." if limpar_recado else f"Recado enviado para {nome_sel}."
+                                )
+                                st.rerun()
+                        except Exception as e:
+                            if erro_quota_google(e):
+                                st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
+                            else:
+                                st.error(f"Não foi possível atualizar o recado: {e}")
+
+                    if wpp_cad_atual:
+                        primeiro_nome_wpp = nome_sel.split()[0] if nome_sel.split() else "atleta"
+                        pix_msg = f" Chave PIX: {pix_cad_atual}." if pix_cad_atual else ""
+                        val_msg = f" no valor de R$ {_formatar_numero_br(valor_cad_atual, 2)}" if valor_cad_atual > 0 else ""
+                        msg_cobranca = (
+                            f"Olá {primeiro_nome_wpp}, tudo bem? Passando para lembrar da mensalidade da consultoria"
+                            f"{val_msg} (vencimento dia {venc_cad_atual}).{pix_msg}"
+                        )
+                        msg_checkin = (
+                            f"Fala {primeiro_nome_wpp}! Tudo certo? Não esquece de responder o check-in da semana no app "
+                            "para eu analisar sua evolução e ajustar os treinos 💪"
+                        )
+                        link_cobranca = formatar_link_whatsapp(wpp_cad_atual, msg_cobranca)
+                        link_checkin = formatar_link_whatsapp(wpp_cad_atual, msg_checkin)
+                        if link_cobranca or link_checkin:
+                            st.divider()
+                            col_w1, col_w2 = st.columns(2)
+                            with col_w1:
+                                if link_cobranca:
+                                    st.link_button("💬 Cobrar mensalidade", link_cobranca, use_container_width=True)
+                            with col_w2:
+                                if link_checkin:
+                                    st.link_button("📝 Lembrar check-in", link_checkin, use_container_width=True)
+                    else:
+                        st.caption("Cadastre o WhatsApp do aluno na aba Cadastro para liberar os atalhos de cobrança e check-in.")
+
+                st.markdown("#### Meta de frequência")
+                confirmacao_meta = st.session_state.pop('meta_semanal_confirmada', None)
+                if confirmacao_meta:
+                    st.success(confirmacao_meta)
+                    st.toast('Meta semanal salva!', icon='✅')
+                linha_meta = df_alunos_select[df_alunos_select['email'] == email_vinculado].iloc[0]
+                try:
+                    meta_atual = int(float(linha_meta.get('treinos_semanais', 0) or 0))
+                except Exception:
+                    meta_atual = 0
+                col_meta, col_salvar_meta = st.columns([2, 1])
+                with col_meta:
+                    nova_meta = st.number_input(
+                        "Treinos esperados por semana",
+                        min_value=0,
+                        max_value=7,
+                        value=meta_atual,
+                        step=1,
+                        key=f"meta_semanal_{email_vinculado}"
+                    )
+                with col_salvar_meta:
+                    st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                    if st.button("Salvar meta", key=f"salvar_meta_{email_vinculado}", use_container_width=True):
+                        try:
+                            df_usuarios_meta = df_usuarios.copy()
+                            if 'treinos_semanais' not in df_usuarios_meta.columns:
+                                df_usuarios_meta['treinos_semanais'] = 0
+                            mask_meta = (
+                                df_usuarios_meta['email'].astype(str).str.strip().str.lower() == email_vinculado
+                            )
+                            if not mask_meta.any():
+                                st.error("Aluno não encontrado para salvar a meta.")
+                            else:
+                                df_usuarios_meta.loc[mask_meta, 'treinos_semanais'] = int(nova_meta)
+                                conn.update(worksheet='usuarios', data=df_usuarios_meta)
+                                st.session_state.meta_semanal_confirmada = (
+                                    f'Meta semanal de {int(nova_meta)} treino(s) salva para {nome_sel}.'
+                                )
+                                ler_planilha.clear()
+                                st.rerun()
+                        except Exception as e:
+                            if erro_quota_google(e):
+                                st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
+                            else:
+                                st.error(f"Não foi possível salvar a meta: {e}")
+
+                st.markdown("### 📅 Calendário de Treinos")
+                if df_aluno.empty:
+                    st.info(f"{nome_sel} ainda não possui treinos com data válida.")
+                else:
+                    mes_opcoes = {m.strftime('%m/%Y'): m for m in meses_disponiveis}
+                    mes_label = st.selectbox('Mês:', list(mes_opcoes.keys()), key=f'coach_mes_treino_{email_vinculado}')
+                    mes_ref = mes_opcoes[mes_label].to_timestamp()
+                    ano, mes = mes_ref.year, mes_ref.month
+                    primeiro_dia_semana = mes_ref.weekday()
+                    import calendar as cal_lib
+                    total_dias = cal_lib.monthrange(ano, mes)[1]
+                    inicio_mes_cal = mes_ref
+                    fim_mes_cal = mes_ref + pd.DateOffset(months=1)
+                    df_mes_cal = df_aluno[(df_aluno['data'] >= inicio_mes_cal) & (df_aluno['data'] < fim_mes_cal)].copy()
+                    treinos_por_dia = df_mes_cal.groupby('data_dia').size().to_dict()
+                    max_treinos = max(treinos_por_dia.values()) if treinos_por_dia else 1
+
+                    dias_semana = ['SEG', 'TER', 'QUA', 'QUI', 'SEX', 'SAB', 'DOM']
+                    cal_html = "<div style='background:rgba(18,17,17,0.95);border-radius:16px;padding:16px;margin-bottom:16px;border:1px solid rgba(255,255,255,0.05);'>"
+                    cal_html += "<div style='display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:8px;'>"
+                    for d in dias_semana:
+                        cal_html += f"<div style='text-align:center;color:#555;font-family:Inter;font-size:9px;letter-spacing:1px;font-weight:600;'>{d}</div>"
+                    cal_html += "</div><div style='display:grid;grid-template-columns:repeat(7,1fr);gap:4px;'>"
+                    for _ in range(primeiro_dia_semana):
+                        cal_html += "<div></div>"
+                    for dia in range(1, total_dias + 1):
+                        data_dia = datetime(ano, mes, dia).date()
+                        qtd = treinos_por_dia.get(data_dia, 0)
+                        if qtd:
+                            intensidade = qtd / max_treinos
+                            opacity = 0.35 + 0.65 * intensidade
+                            bg = f"rgba(249,192,61,{opacity:.2f})"
+                            cor_txt = '#0A0A0A' if intensidade > 0.5 else '#F9C03D'
+                            borda = '1px solid rgba(249,192,61,0.55)'
+                        else:
+                            bg = 'rgba(255,255,255,0.03)'
+                            cor_txt = '#333'
+                            borda = '1px solid rgba(255,255,255,0.04)'
+                        cal_html += (
+                            f"<div title='{qtd} registros' style='aspect-ratio:1;display:flex;align-items:center;justify-content:center;"
+                            f"border-radius:8px;background:{bg};border:{borda};font-family:Space Grotesk;font-size:11px;font-weight:700;color:{cor_txt};'>{dia}</div>"
+                        )
+                    cal_html += "</div></div>"
+                    st.markdown(cal_html, unsafe_allow_html=True)
+
+                st.markdown("### 💬 Últimos treinos e comentários")
+                if df_aluno.empty:
+                    st.info(f"{nome_sel} ainda não possui treinos registrados.")
+                else:
+                    df_sessoes = df_aluno.copy()
+                    if 'treino' not in df_sessoes.columns:
+                        df_sessoes['treino'] = 'Treino'
+                    if 'comentario' not in df_sessoes.columns:
+                        df_sessoes['comentario'] = ''
+                    df_sessoes['carga_num'] = pd.to_numeric(df_sessoes.get('carga', 0), errors='coerce').fillna(0.0)
+                    df_sessoes['comentario'] = df_sessoes['comentario'].fillna('').astype(str).str.strip()
+                    df_sessoes.loc[df_sessoes['comentario'].str.lower().isin(['nan', 'none']), 'comentario'] = ''
+                    resumo_sessoes = (
+                        df_sessoes.groupby(['data_dia', 'treino'], as_index=False)
+                        .agg(
+                            Exercicios=('exercicio', 'count'),
+                            Carga_max=('carga_num', 'max'),
+                            Comentario=('comentario', lambda s: next((x for x in s if x), '-'))
+                        )
+                        .sort_values('data_dia', ascending=False)
+                        .head(10)
+                    )
+                    resumo_sessoes['Data'] = pd.to_datetime(resumo_sessoes['data_dia']).dt.strftime('%d/%m/%Y')
+                    resumo_sessoes['Carga máx.'] = resumo_sessoes['Carga_max'].apply(lambda v: f"{_formatar_numero_br(v)} kg" if v > 0 else "-")
+                    st.dataframe(
+                        resumo_sessoes[['Data', 'treino', 'Exercicios', 'Carga máx.', 'Comentario']].rename(columns={
+                            'treino': 'Treino',
+                            'Exercicios': 'Exercícios',
+                            'Comentario': 'Comentário do aluno'
+                        }),
+                        hide_index=True,
+                        use_container_width=True
+                    )
+
+            # ==========================================================
+            # ABA COACH 2: PROTOCOLO DE TREINO
+            # ==========================================================
+            elif aba_coach_atual == "treino":
+                st.markdown("### 📋 Protocolo de Treino")
+                exibir_confirmacoes_montador()
+                try:
+                    df_treinos_todos = dataframe_com_colunas(
+                        ler_sem_cache('planilha_treinos'),
+                        ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
+                    )
+                    df_treinos_todos['email_aluno'] = (
+                        df_treinos_todos['email_aluno'].fillna('').astype(str).str.strip().str.lower()
+                    )
+                    df_protocolos = df_treinos_todos[df_treinos_todos['email_aluno'] == email_vinculado].copy()
+                    if 'ordem' in df_protocolos.columns:
+                        df_protocolos['_ordem_editor'] = pd.to_numeric(df_protocolos['ordem'], errors='coerce').fillna(9999)
+                        df_protocolos = df_protocolos.sort_values(['treino_nome', '_ordem_editor'], kind='stable')
+                    if df_protocolos.empty:
+                        st.info("Nenhum protocolo cadastrado para este aluno.")
+                    else:
+                        cargas_por_exercicio = {}
+                        if not df_aluno.empty and {'exercicio', 'carga', 'data'}.issubset(df_aluno.columns):
+                            df_cargas = df_aluno.copy()
+                            df_cargas['carga'] = pd.to_numeric(df_cargas['carga'], errors='coerce')
+                            df_cargas = df_cargas.dropna(subset=['carga']).sort_values('data')
+                            for exercicio, grupo in df_cargas.groupby('exercicio'):
+                                cargas = grupo['carga'].tolist()
+                                ultima = cargas[-1] if cargas else None
+                                anterior = cargas[-2] if len(cargas) >= 2 else None
+                                if ultima is None:
+                                    texto_carga = '-'
+                                elif anterior is not None and ultima > anterior:
+                                    texto_carga = f"🟢 ↑ {_formatar_numero_br(ultima)} kg"
+                                else:
+                                    texto_carga = f"{_formatar_numero_br(ultima)} kg"
+                                cargas_por_exercicio[str(exercicio).strip().lower()] = texto_carga
+
+                        for idx_treino, (treino_nome, df_treino) in enumerate(df_protocolos.groupby('treino_nome', sort=False)):
+                            nome_treino_limpo = str(treino_nome).strip()
+                            editando_este = (
+                                st.session_state.get('montador_email') == email_vinculado and
+                                st.session_state.get('montador_treino_original') == nome_treino_limpo
+                            )
+                            rotulo_expander = f"{treino_nome} · em edição" if editando_este else f"{treino_nome}"
+                            with st.expander(rotulo_expander, expanded=False):
+                                tabela_treino = df_treino.copy()
+                                tabela_treino['carga_exibida'] = tabela_treino['exercicio'].astype(str).str.strip().str.lower().map(cargas_por_exercicio).fillna('-')
+                                st.dataframe(
+                                    tabela_treino.rename(columns={
+                                        'exercicio': 'Exercício',
+                                        'series': 'Séries',
+                                        'reps': 'Reps',
+                                        'carga_exibida': 'Carga'
+                                    })[['Exercício', 'Séries', 'Reps', 'Carga']],
+                                    hide_index=True,
+                                    use_container_width=True
+                                )
+                                col_ed_treino, col_dup_treino = st.columns(2)
+                                with col_ed_treino:
+                                    if st.button(
+                                        "✏️ Editar treino",
+                                        key=f"editar_protocolo_inline_{email_vinculado}_{idx_treino}",
+                                        use_container_width=True
+                                    ):
+                                        iniciar_montador_treino(
+                                            email_vinculado,
+                                            nome_treino_limpo,
+                                            preparar_exercicios_editor(df_treino),
+                                            "protocolo"
+                                        )
+                                        st.rerun()
+                                with col_dup_treino:
+                                    if st.button(
+                                        "📋 Duplicar",
+                                        key=f"duplicar_protocolo_inline_{email_vinculado}_{idx_treino}",
+                                        use_container_width=True
+                                    ):
+                                        iniciar_montador_treino(
+                                            email_vinculado,
+                                            f"{nome_treino_limpo} (cópia)",
+                                            preparar_exercicios_editor(df_treino),
+                                            "novo"
+                                        )
+                                        st.rerun()
+
+                    chave_extras = f"protocolo_extras_{email_vinculado}"
+                    col_novo_treino, col_extras_treino = st.columns(2)
+                    with col_novo_treino:
+                        if st.button(
+                            "➕ Novo treino",
+                            key=f"novo_treino_inline_{email_vinculado}",
+                            use_container_width=True
+                        ):
+                            iniciar_montador_treino(
+                                email_vinculado,
+                                "Novo treino",
+                                pd.DataFrame(columns=COLUNAS_EDITOR_TREINO),
+                                "novo"
+                            )
+                            st.rerun()
+                    with col_extras_treino:
+                        extras_abertos = bool(st.session_state.get(chave_extras, False))
+                        rotulo_extras = "Fechar modelos e opções" if extras_abertos else "📚 Modelos, copiar ou histórico"
+                        if st.button(
+                            rotulo_extras,
+                            key=f"btn_extras_inline_{email_vinculado}",
+                            use_container_width=True
+                        ):
+                            st.session_state[chave_extras] = not extras_abertos
+                            st.rerun()
+
+                    df_biblioteca_inline = None
+                    if st.session_state.get(chave_extras, False):
+                        df_biblioteca_inline = ler_aba_opcional(
+                            'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS, ler_sem_cache
+                        )
+                        df_modelos_inline = ler_aba_opcional(
+                            'modelos_treino', COLUNAS_MODELOS_TREINO, ler_sem_cache
+                        )
+                        df_historico_inline = ler_aba_opcional(
+                            'historico_protocolos', COLUNAS_HISTORICO_PROTOCOLOS, ler_sem_cache
+                        )
+                        aba_mod_inline, aba_cop_inline, aba_hist_inline, aba_bib_inline = st.tabs([
+                            'Modelos', 'Copiar de aluno', 'Histórico', 'Biblioteca'
+                        ])
+                        with aba_mod_inline:
+                            render_aba_modelos_treino(
+                                df_modelos_inline, email_vinculado, conn, ler_planilha.clear, permitir_carregar=True
+                            )
+                        with aba_cop_inline:
+                            render_aba_copiar_de_aluno(df_treinos_todos, df_alunos_coach, email_vinculado)
+                        with aba_hist_inline:
+                            render_aba_historico_protocolos(df_historico_inline, email_vinculado)
+                        with aba_bib_inline:
+                            render_aba_biblioteca_exercicios(
+                                df_biblioteca_inline, conn, ler_sem_cache, ler_planilha.clear,
+                                key_suffix='_inline', df_treinos=df_treinos_todos
+                            )
+
+                    if st.session_state.get('montador_email') == email_vinculado:
+                        if df_biblioteca_inline is None:
+                            df_biblioteca_inline = ler_aba_opcional(
+                                'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS, ler_sem_cache
+                            )
+                        catalogo_inline = preparar_catalogo_exercicios(
+                            df_treinos_todos, df_biblioteca_inline
+                        )
+                        treino_em_edicao = str(st.session_state.get('montador_treino_nome', '') or 'Novo treino').strip()
+                        st.divider()
+                        st.markdown(f"#### ✏️ Editando protocolo: {html.escape(treino_em_edicao)}")
+                        st.caption("Edite direto na tabela e clique em publicar quando estiver pronto.")
+                        render_editor_protocolo(
+                            email_vinculado,
+                            nome_sel,
+                            catalogo_inline,
+                            conn,
+                            ler_sem_cache,
+                            ler_planilha.clear,
+                            df_treinos_todos=df_treinos_todos,
+                            fechar_ao_publicar=True
+                        )
+                except Exception as e:
+                    if erro_quota_google(e):
+                        st.warning("O Google Sheets está temporariamente ocupado. Aguarde cerca de um minuto e tente novamente.")
+                    else:
+                        st.warning(f"Não foi possível carregar o protocolo de treino: {e}")
+
+            # ==========================================================
+            # ABA COACH 3: DIETA E MACROS
+            # ==========================================================
+            elif aba_coach_atual == "dieta":
+                render_secao_dieta_coach(
+                    email_vinculado,
+                    nome_sel,
+                    df_alunos_coach,
+                    conn,
+                    ler_sem_cache,
+                    ler_planilha.clear,
+                )
+
+            # ==========================================================
+            # ABA COACH 4: CHECK-INS E RELATÓRIO MENSAL
+            # ==========================================================
+            elif aba_coach_atual == "checkins":
+                st.markdown("### 📋 Histórico de Check-ins")
+                try:
+                    df_ci = ler_sem_cache("checkins")
+                    if not df_ci.empty:
+                        df_ci['email'] = df_ci['email'].astype(str).str.strip().str.lower()
+                        df_ci['data'] = parse_data_br(df_ci['data'])
+                        df_ci = df_ci.dropna(subset=['data'])
+                        df_f = df_ci[df_ci['email'] == email_vinculado].sort_values('data')
+                        if not df_f.empty:
+                            colunas_principais_ci = [
+                                "data", "peso", "adesao_semana", "intensidade_treinos",
+                                "sono_medio_horas", "recuperacao_pos_treino", "estresse_rotina",
+                                "nivel_dor", "dor_desconforto", "performance_semana", "feedback"
+                            ]
+                            colunas_exibir_ci = [c for c in colunas_principais_ci if c in df_f.columns]
+                            for col_legado in ("periodo_cansaco", "horario_maior_fome"):
+                                if col_legado in df_f.columns:
+                                    vals = df_f[col_legado].dropna().astype(str).str.strip()
+                                    if (vals != "").any() and (vals.str.lower() != "nan").any():
+                                        colunas_exibir_ci.append(col_legado)
+                            st.dataframe(
+                                df_f.sort_values('data', ascending=False)[colunas_exibir_ci],
+                                column_config={
+                                    "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
+                                    "peso": st.column_config.NumberColumn("Peso (kg)", format="%.1f"),
+                                    "adesao_semana": "Adesão",
+                                    "intensidade_treinos": "Intensidade",
+                                    "sono_medio_horas": st.column_config.NumberColumn("Sono (h)", format="%.1f"),
+                                    "recuperacao_pos_treino": "Recuperação",
+                                    "estresse_rotina": "Estresse",
+                                    "nivel_dor": "Nível de dor",
+                                    "dor_desconforto": "Local da dor",
+                                    "performance_semana": st.column_config.NumberColumn("Nota (0-10)"),
+                                    "feedback": "Resumo da semana",
+                                    "periodo_cansaco": "Maior cansaço",
+                                    "horario_maior_fome": "Horário de maior fome",
+                                },
+                                hide_index=True,
+                                use_container_width=True
+                            )
+                        else:
+                            st.info(f"Nenhum check-in para {nome_sel}.")
+                    else:
+                        st.info("Aba de check-ins está vazia.")
+                except Exception as e:
+                    st.error(f"Erro check-ins: {e}")
+
+                st.divider()
+                st.markdown("### 📄 Relatório Mensal")
+                mes_opcoes_relatorio = {m.strftime('%m/%Y'): m for m in meses_disponiveis}
+                mes_relatorio_label = st.selectbox('Mês do relatório:', list(mes_opcoes_relatorio.keys()), key=f'coach_mes_relatorio_{email_vinculado}')
+                periodo_relatorio = mes_opcoes_relatorio[mes_relatorio_label].to_timestamp()
+                inicio_relatorio = periodo_relatorio
+                fim_relatorio = periodo_relatorio + pd.DateOffset(months=1)
+                df_relatorio_treinos = df_aluno[(df_aluno['data'] >= inicio_relatorio) & (df_aluno['data'] < fim_relatorio)].copy() if not df_aluno.empty else pd.DataFrame()
+                try:
+                    df_ci_relatorio = ler_sem_cache("checkins")
+                    if not df_ci_relatorio.empty:
+                        df_ci_relatorio['email'] = df_ci_relatorio['email'].astype(str).str.strip().str.lower()
+                        df_ci_relatorio['data'] = parse_data_br(df_ci_relatorio['data'])
+                        df_ci_relatorio = df_ci_relatorio.dropna(subset=['data'])
+                        df_ci_relatorio = df_ci_relatorio[
+                            (df_ci_relatorio['email'] == email_vinculado) &
+                            (df_ci_relatorio['data'] >= inicio_relatorio) &
+                            (df_ci_relatorio['data'] < fim_relatorio)
+                        ].copy()
+                    else:
+                        df_ci_relatorio = pd.DataFrame()
+                except Exception:
+                    df_ci_relatorio = pd.DataFrame()
+
+                feedback_automatico = gerar_feedback_mensal(
+                    nome_sel,
+                    periodo_relatorio,
+                    df_relatorio_treinos,
+                    df_ci_relatorio
+                )
+                observacoes_relatorio = st.text_area(
+                    'Feedback mensal:',
+                    value=feedback_automatico,
+                    height=260,
+                    help='O texto é gerado pelos dados do mês e pode ser revisado antes do download.',
+                    key=f'feedback_relatorio_{email_vinculado}_{mes_relatorio_label}'
+                )
+                relatorio_html = gerar_relatorio_mensal_html(
+                    nome_sel,
+                    email_vinculado,
+                    periodo_relatorio,
+                    df_relatorio_treinos,
+                    df_ci_relatorio,
+                    observacoes_relatorio
+                )
+                relatorio_pdf = gerar_relatorio_mensal_pdf(
+                    nome_sel,
+                    email_vinculado,
+                    periodo_relatorio,
+                    df_relatorio_treinos,
+                    df_ci_relatorio,
+                    observacoes_relatorio
+                )
+                base_nome_arquivo = f"relatorio_{nome_sel.lower().replace(' ', '_')}_{mes_relatorio_label.replace('/', '-')}"
+                col_dl_pdf, col_dl_html = st.columns(2)
+                with col_dl_pdf:
+                    if relatorio_pdf is not None:
+                        st.download_button(
+                            '📥 Baixar relatório (PDF)',
+                            data=relatorio_pdf,
+                            file_name=f"{base_nome_arquivo}.pdf",
+                            mime='application/pdf',
+                            use_container_width=True,
+                            type='primary',
+                            key=f'download_relatorio_pdf_{email_vinculado}_{mes_relatorio_label}'
+                        )
+                    else:
+                        st.info("Instale `reportlab` para habilitar a exportação em PDF.")
+                with col_dl_html:
+                    st.download_button(
+                        '🌐 Baixar relatório (HTML)',
+                        data=relatorio_html.encode('utf-8'),
+                        file_name=f"{base_nome_arquivo}.html",
+                        mime='text/html',
+                        use_container_width=True,
+                        key=f'download_relatorio_{email_vinculado}_{mes_relatorio_label}'
+                    )
+
+            # ==========================================================
+            # ABA COACH 5: CADASTRO, ACESSO E PAGAMENTO
+            # ==========================================================
+            elif aba_coach_atual == "cadastro":
+                st.markdown('### 💳 Registrar Pagamento')
+                confirmacao_pagamento = st.session_state.pop('pagamento_confirmado', None)
+                if confirmacao_pagamento:
+                    st.success(confirmacao_pagamento)
+                    st.toast('Pagamento registrado com sucesso!', icon='✅')
+                try:
+                    df_pag = carregar_pagamentos_seguro()
+                    linha_aluno_pag = df_alunos_coach[df_alunos_coach['email'] == email_vinculado].iloc[0]
+
+                    col_data_pago, col_btn_pago = st.columns([2, 1])
+                    with col_data_pago:
+                        data_pago = st.date_input('Data do pagamento', value=agora_brasilia().date(), key=f'data_pago_{email_vinculado}')
+                    with col_btn_pago:
+                        st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
+                        if st.button('PAGO', key=f'btn_pago_{email_vinculado}', use_container_width=True):
+                            df_pag_atualizado = registrar_pagamento_aluno(df_pag, linha_aluno_pag, data_pago)
+                            conn.update(worksheet='pagamentos', data=df_pag_atualizado)
+                            st.session_state.pagamento_confirmado = (
+                                f'Pagamento de {nome_sel} registrado com sucesso em '
+                                f'{data_pago.strftime("%d/%m/%Y")}.'
+                            )
+                            ler_planilha.clear()
+                            st.rerun()
+                        st.markdown('</div>', unsafe_allow_html=True)
+
+                    st.caption('O botão PAGO registra ou atualiza o pagamento do aluno selecionado no mês da data informada.')
+                except Exception as e:
+                    if erro_quota_google(e):
+                        st.warning(
+                            "O Google Sheets atingiu o limite temporário de leituras. Aguarde cerca de 60 segundos "
+                            "e atualize a página. Se você já clicou em PAGO, confira o status antes de clicar novamente."
+                        )
+                    else:
+                        st.error(f'Erro ao registrar pagamento: {e}')
+
+                st.divider()
+                st.markdown("### ✏️ Cadastro, mensalidade e senha")
                 with st.form(f"form_editar_cadastro_{email_vinculado}"):
                     edit_nome = st.text_input("Nome completo", value=nome_sel)
                     col_ed_val, col_ed_venc = st.columns(2)
@@ -1498,559 +2107,33 @@ else:
                             else:
                                 st.error(f"Não foi possível atualizar o cadastro: {e}")
 
-            with st.expander("📣 Recado no app e WhatsApp", expanded=False):
-                confirmacao_recado = st.session_state.pop('recado_coach_salvo', None)
-                if confirmacao_recado:
-                    st.success(confirmacao_recado)
-                    st.toast('Recado atualizado!', icon='✅')
-                msg_atual_raw = linha_cad.get('mensagem_coach', '')
-                msg_atual = '' if pd.isna(msg_atual_raw) or str(msg_atual_raw).strip().lower() in ('nan', 'none') else str(msg_atual_raw).strip()
-                novo_recado = st.text_area(
-                    "Mensagem que aparece em destaque quando o aluno abre o app",
-                    value=msg_atual,
-                    placeholder="Ex.: Parabéns pela evolução essa semana! Subi a carga do supino no Treino A.",
-                    key=f"recado_coach_input_{email_vinculado}"
-                )
-                col_env_rec, col_limp_rec = st.columns(2)
-                with col_env_rec:
-                    enviar_recado = st.button(
-                        "📣 Enviar recado no app",
-                        key=f"btn_enviar_recado_{email_vinculado}",
-                        type="primary",
-                        use_container_width=True
+                st.divider()
+                with st.expander("🔒 Acesso ao aplicativo", expanded=False):
+                    acesso_desejado = st.checkbox(
+                        "Acesso ativo",
+                        value=acesso_atual,
+                        key=f"acesso_ativo_{email_vinculado}"
                     )
-                with col_limp_rec:
-                    limpar_recado = st.button(
-                        "Limpar recado",
-                        key=f"btn_limpar_recado_{email_vinculado}",
-                        disabled=not bool(msg_atual),
-                        use_container_width=True
-                    )
-
-                if enviar_recado or limpar_recado:
-                    texto_salvar_msg = "" if limpar_recado else novo_recado.strip()
-                    try:
-                        df_usuarios_msg = df_usuarios.copy()
-                        if 'mensagem_coach' not in df_usuarios_msg.columns:
-                            df_usuarios_msg['mensagem_coach'] = ''
-                        df_usuarios_msg['mensagem_coach'] = df_usuarios_msg['mensagem_coach'].astype('object')
-                        mask_msg = df_usuarios_msg['email'].astype(str).str.strip().str.lower() == email_vinculado
-                        if mask_msg.any():
-                            df_usuarios_msg.loc[mask_msg, 'mensagem_coach'] = texto_salvar_msg
-                            conn.update(worksheet='usuarios', data=df_usuarios_msg)
+                    if st.button("Atualizar acesso", key=f"atualizar_acesso_{email_vinculado}", use_container_width=True):
+                        try:
+                            df_usuarios_acesso = df_usuarios.copy()
+                            if 'acesso_ativo' not in df_usuarios_acesso.columns:
+                                df_usuarios_acesso['acesso_ativo'] = ''
+                            # A planilha pode trazer a coluna inteira como float por estar vazia.
+                            df_usuarios_acesso['acesso_ativo'] = df_usuarios_acesso['acesso_ativo'].astype('object')
+                            mascara_acesso = (
+                                df_usuarios_acesso['email'].astype(str).str.strip().str.lower() == email_vinculado
+                            )
+                            df_usuarios_acesso.loc[mascara_acesso, 'acesso_ativo'] = (
+                                'ativo' if acesso_desejado else 'inativo'
+                            )
+                            conn.update(worksheet='usuarios', data=df_usuarios_acesso)
                             ler_planilha.clear()
-                            st.session_state.recado_coach_salvo = (
-                                "Recado removido." if limpar_recado else f"Recado enviado para {nome_sel}."
-                            )
+                            status_acesso = 'ativado' if acesso_desejado else 'desativado'
+                            st.success(f'Acesso de {nome_sel} {status_acesso} com sucesso.')
                             st.rerun()
-                    except Exception as e:
-                        if erro_quota_google(e):
-                            st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
-                        else:
-                            st.error(f"Não foi possível atualizar o recado: {e}")
-
-                if wpp_cad_atual:
-                    primeiro_nome_wpp = nome_sel.split()[0] if nome_sel.split() else "atleta"
-                    pix_msg = f" Chave PIX: {pix_cad_atual}." if pix_cad_atual else ""
-                    val_msg = f" no valor de R$ {_formatar_numero_br(valor_cad_atual, 2)}" if valor_cad_atual > 0 else ""
-                    msg_cobranca = (
-                        f"Olá {primeiro_nome_wpp}, tudo bem? Passando para lembrar da mensalidade da consultoria"
-                        f"{val_msg} (vencimento dia {venc_cad_atual}).{pix_msg}"
-                    )
-                    msg_checkin = (
-                        f"Fala {primeiro_nome_wpp}! Tudo certo? Não esquece de responder o check-in da semana no app "
-                        "para eu analisar sua evolução e ajustar os treinos 💪"
-                    )
-                    link_cobranca = formatar_link_whatsapp(wpp_cad_atual, msg_cobranca)
-                    link_checkin = formatar_link_whatsapp(wpp_cad_atual, msg_checkin)
-                    if link_cobranca or link_checkin:
-                        st.divider()
-                        col_w1, col_w2 = st.columns(2)
-                        with col_w1:
-                            if link_cobranca:
-                                st.link_button("💬 Cobrar mensalidade", link_cobranca, use_container_width=True)
-                        with col_w2:
-                            if link_checkin:
-                                st.link_button("📝 Lembrar check-in", link_checkin, use_container_width=True)
-                else:
-                    st.caption("Cadastre o WhatsApp do aluno acima para liberar os atalhos de cobrança e check-in.")
-
-            st.divider()
-            st.markdown("#### Meta de frequência")
-            confirmacao_meta = st.session_state.pop('meta_semanal_confirmada', None)
-            if confirmacao_meta:
-                st.success(confirmacao_meta)
-                st.toast('Meta semanal salva!', icon='✅')
-            linha_meta = df_alunos_select[df_alunos_select['email'] == email_vinculado].iloc[0]
-            try:
-                meta_atual = int(float(linha_meta.get('treinos_semanais', 0) or 0))
-            except Exception:
-                meta_atual = 0
-            col_meta, col_salvar_meta = st.columns([2, 1])
-            with col_meta:
-                nova_meta = st.number_input(
-                    "Treinos esperados por semana",
-                    min_value=0,
-                    max_value=7,
-                    value=meta_atual,
-                    step=1,
-                    key=f"meta_semanal_{email_vinculado}"
-                )
-            with col_salvar_meta:
-                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                if st.button("Salvar meta", key=f"salvar_meta_{email_vinculado}", use_container_width=True):
-                    try:
-                        df_usuarios_meta = df_usuarios.copy()
-                        if 'treinos_semanais' not in df_usuarios_meta.columns:
-                            df_usuarios_meta['treinos_semanais'] = 0
-                        mask_meta = (
-                            df_usuarios_meta['email'].astype(str).str.strip().str.lower() == email_vinculado
-                        )
-                        if not mask_meta.any():
-                            st.error("Aluno não encontrado para salvar a meta.")
-                        else:
-                            df_usuarios_meta.loc[mask_meta, 'treinos_semanais'] = int(nova_meta)
-                            conn.update(worksheet='usuarios', data=df_usuarios_meta)
-                            st.session_state.meta_semanal_confirmada = (
-                                f'Meta semanal de {int(nova_meta)} treino(s) salva para {nome_sel}.'
-                            )
-                            ler_planilha.clear()
-                            st.rerun()
-                    except Exception as e:
-                        if erro_quota_google(e):
-                            st.warning("Limite temporário do Google Sheets. Aguarde um minuto e tente novamente.")
-                        else:
-                            st.error(f"Não foi possível salvar a meta: {e}")
-
-            if not df_coach.empty and 'email_aluno' in df_coach.columns:
-                df_coach['email_aluno'] = df_coach['email_aluno'].astype(str).str.strip().str.lower()
-                df_aluno = df_coach[df_coach['email_aluno'] == email_vinculado].copy()
-            else:
-                df_aluno = pd.DataFrame()
-
-            if not df_aluno.empty and 'data' in df_aluno.columns:
-                df_aluno['data'] = parse_data_br(df_aluno['data'])
-                df_aluno = df_aluno.dropna(subset=['data'])
-                if not df_aluno.empty:
-                    df_aluno['data_dia'] = df_aluno['data'].dt.date
-                    df_aluno['data_display'] = df_aluno['data'].dt.strftime('%d/%m/%Y')
-
-            st.markdown("### 📅 Calendário de Treinos")
-            if df_aluno.empty:
-                st.info(f"{nome_sel} ainda não possui treinos com data válida.")
-                meses_disponiveis = [pd.Period(agora_brasilia().date(), freq='M')]
-            else:
-                meses_disponiveis = sorted(df_aluno['data'].dt.to_period('M').unique(), reverse=True)
-                mes_opcoes = {m.strftime('%m/%Y'): m for m in meses_disponiveis}
-                mes_label = st.selectbox('Mês:', list(mes_opcoes.keys()), key=f'coach_mes_treino_{email_vinculado}')
-                mes_ref = mes_opcoes[mes_label].to_timestamp()
-                ano, mes = mes_ref.year, mes_ref.month
-                primeiro_dia_semana = mes_ref.weekday()
-                import calendar as cal_lib
-                total_dias = cal_lib.monthrange(ano, mes)[1]
-                inicio_mes_cal = mes_ref
-                fim_mes_cal = mes_ref + pd.DateOffset(months=1)
-                df_mes_cal = df_aluno[(df_aluno['data'] >= inicio_mes_cal) & (df_aluno['data'] < fim_mes_cal)].copy()
-                treinos_por_dia = df_mes_cal.groupby('data_dia').size().to_dict()
-                max_treinos = max(treinos_por_dia.values()) if treinos_por_dia else 1
-
-                dias_semana = ['SEG', 'TER', 'QUA', 'QUI', 'SEX', 'SAB', 'DOM']
-                cal_html = "<div style='background:rgba(18,17,17,0.95);border-radius:16px;padding:16px;margin-bottom:16px;border:1px solid rgba(255,255,255,0.05);'>"
-                cal_html += "<div style='display:grid;grid-template-columns:repeat(7,1fr);gap:4px;margin-bottom:8px;'>"
-                for d in dias_semana:
-                    cal_html += f"<div style='text-align:center;color:#555;font-family:Inter;font-size:9px;letter-spacing:1px;font-weight:600;'>{d}</div>"
-                cal_html += "</div><div style='display:grid;grid-template-columns:repeat(7,1fr);gap:4px;'>"
-                for _ in range(primeiro_dia_semana):
-                    cal_html += "<div></div>"
-                for dia in range(1, total_dias + 1):
-                    data_dia = datetime(ano, mes, dia).date()
-                    qtd = treinos_por_dia.get(data_dia, 0)
-                    if qtd:
-                        intensidade = qtd / max_treinos
-                        opacity = 0.35 + 0.65 * intensidade
-                        bg = f"rgba(249,192,61,{opacity:.2f})"
-                        cor_txt = '#0A0A0A' if intensidade > 0.5 else '#F9C03D'
-                        borda = '1px solid rgba(249,192,61,0.55)'
-                    else:
-                        bg = 'rgba(255,255,255,0.03)'
-                        cor_txt = '#333'
-                        borda = '1px solid rgba(255,255,255,0.04)'
-                    cal_html += (
-                        f"<div title='{qtd} registros' style='aspect-ratio:1;display:flex;align-items:center;justify-content:center;"
-                        f"border-radius:8px;background:{bg};border:{borda};font-family:Space Grotesk;font-size:11px;font-weight:700;color:{cor_txt};'>{dia}</div>"
-                    )
-                cal_html += "</div></div>"
-                st.markdown(cal_html, unsafe_allow_html=True)
-
-            st.markdown("### 💬 Últimos treinos e comentários")
-            if df_aluno.empty:
-                st.info(f"{nome_sel} ainda não possui treinos registrados.")
-            else:
-                df_sessoes = df_aluno.copy()
-                if 'treino' not in df_sessoes.columns:
-                    df_sessoes['treino'] = 'Treino'
-                if 'comentario' not in df_sessoes.columns:
-                    df_sessoes['comentario'] = ''
-                df_sessoes['carga_num'] = pd.to_numeric(df_sessoes.get('carga', 0), errors='coerce').fillna(0.0)
-                df_sessoes['comentario'] = df_sessoes['comentario'].fillna('').astype(str).str.strip()
-                df_sessoes.loc[df_sessoes['comentario'].str.lower().isin(['nan', 'none']), 'comentario'] = ''
-                resumo_sessoes = (
-                    df_sessoes.groupby(['data_dia', 'treino'], as_index=False)
-                    .agg(
-                        Exercicios=('exercicio', 'count'),
-                        Carga_max=('carga_num', 'max'),
-                        Comentario=('comentario', lambda s: next((x for x in s if x), '-'))
-                    )
-                    .sort_values('data_dia', ascending=False)
-                    .head(10)
-                )
-                resumo_sessoes['Data'] = pd.to_datetime(resumo_sessoes['data_dia']).dt.strftime('%d/%m/%Y')
-                resumo_sessoes['Carga máx.'] = resumo_sessoes['Carga_max'].apply(lambda v: f"{_formatar_numero_br(v)} kg" if v > 0 else "-")
-                st.dataframe(
-                    resumo_sessoes[['Data', 'treino', 'Exercicios', 'Carga máx.', 'Comentario']].rename(columns={
-                        'treino': 'Treino',
-                        'Exercicios': 'Exercícios',
-                        'Comentario': 'Comentário do aluno'
-                    }),
-                    hide_index=True,
-                    use_container_width=True
-                )
-
-            st.markdown("### 📋 Protocolo de Treino")
-            exibir_confirmacoes_montador()
-            try:
-                df_treinos_todos = dataframe_com_colunas(
-                    ler_sem_cache('planilha_treinos'),
-                    ['email_aluno', 'treino_nome'] + COLUNAS_EDITOR_TREINO
-                )
-                df_treinos_todos['email_aluno'] = (
-                    df_treinos_todos['email_aluno'].fillna('').astype(str).str.strip().str.lower()
-                )
-                df_protocolos = df_treinos_todos[df_treinos_todos['email_aluno'] == email_vinculado].copy()
-                if 'ordem' in df_protocolos.columns:
-                    df_protocolos['_ordem_editor'] = pd.to_numeric(df_protocolos['ordem'], errors='coerce').fillna(9999)
-                    df_protocolos = df_protocolos.sort_values(['treino_nome', '_ordem_editor'], kind='stable')
-                if df_protocolos.empty:
-                    st.info("Nenhum protocolo cadastrado para este aluno.")
-                else:
-                    cargas_por_exercicio = {}
-                    if not df_aluno.empty and {'exercicio', 'carga', 'data'}.issubset(df_aluno.columns):
-                        df_cargas = df_aluno.copy()
-                        df_cargas['carga'] = pd.to_numeric(df_cargas['carga'], errors='coerce')
-                        df_cargas = df_cargas.dropna(subset=['carga']).sort_values('data')
-                        for exercicio, grupo in df_cargas.groupby('exercicio'):
-                            cargas = grupo['carga'].tolist()
-                            ultima = cargas[-1] if cargas else None
-                            anterior = cargas[-2] if len(cargas) >= 2 else None
-                            if ultima is None:
-                                texto_carga = '-'
-                            elif anterior is not None and ultima > anterior:
-                                texto_carga = f"🟢 ↑ {_formatar_numero_br(ultima)} kg"
-                            else:
-                                texto_carga = f"{_formatar_numero_br(ultima)} kg"
-                            cargas_por_exercicio[str(exercicio).strip().lower()] = texto_carga
-
-                    for idx_treino, (treino_nome, df_treino) in enumerate(df_protocolos.groupby('treino_nome', sort=False)):
-                        nome_treino_limpo = str(treino_nome).strip()
-                        editando_este = (
-                            st.session_state.get('montador_email') == email_vinculado and
-                            st.session_state.get('montador_treino_original') == nome_treino_limpo
-                        )
-                        rotulo_expander = f"{treino_nome} · em edição" if editando_este else f"{treino_nome}"
-                        with st.expander(rotulo_expander, expanded=False):
-                            tabela_treino = df_treino.copy()
-                            tabela_treino['carga_exibida'] = tabela_treino['exercicio'].astype(str).str.strip().str.lower().map(cargas_por_exercicio).fillna('-')
-                            st.dataframe(
-                                tabela_treino.rename(columns={
-                                    'exercicio': 'Exercício',
-                                    'series': 'Séries',
-                                    'reps': 'Reps',
-                                    'carga_exibida': 'Carga'
-                                })[['Exercício', 'Séries', 'Reps', 'Carga']],
-                                hide_index=True,
-                                use_container_width=True
-                            )
-                            col_ed_treino, col_dup_treino = st.columns(2)
-                            with col_ed_treino:
-                                if st.button(
-                                    "✏️ Editar treino",
-                                    key=f"editar_protocolo_inline_{email_vinculado}_{idx_treino}",
-                                    use_container_width=True
-                                ):
-                                    iniciar_montador_treino(
-                                        email_vinculado,
-                                        nome_treino_limpo,
-                                        preparar_exercicios_editor(df_treino),
-                                        "protocolo"
-                                    )
-                                    st.rerun()
-                            with col_dup_treino:
-                                if st.button(
-                                    "📋 Duplicar",
-                                    key=f"duplicar_protocolo_inline_{email_vinculado}_{idx_treino}",
-                                    use_container_width=True
-                                ):
-                                    iniciar_montador_treino(
-                                        email_vinculado,
-                                        f"{nome_treino_limpo} (cópia)",
-                                        preparar_exercicios_editor(df_treino),
-                                        "novo"
-                                    )
-                                    st.rerun()
-
-                chave_extras = f"protocolo_extras_{email_vinculado}"
-                col_novo_treino, col_extras_treino = st.columns(2)
-                with col_novo_treino:
-                    if st.button(
-                        "➕ Novo treino",
-                        key=f"novo_treino_inline_{email_vinculado}",
-                        use_container_width=True
-                    ):
-                        iniciar_montador_treino(
-                            email_vinculado,
-                            "Novo treino",
-                            pd.DataFrame(columns=COLUNAS_EDITOR_TREINO),
-                            "novo"
-                        )
-                        st.rerun()
-                with col_extras_treino:
-                    extras_abertos = bool(st.session_state.get(chave_extras, False))
-                    rotulo_extras = "Fechar modelos e opções" if extras_abertos else "📚 Modelos, copiar ou histórico"
-                    if st.button(
-                        rotulo_extras,
-                        key=f"btn_extras_inline_{email_vinculado}",
-                        use_container_width=True
-                    ):
-                        st.session_state[chave_extras] = not extras_abertos
-                        st.rerun()
-
-                df_biblioteca_inline = None
-                if st.session_state.get(chave_extras, False):
-                    df_biblioteca_inline = ler_aba_opcional(
-                        'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS, ler_sem_cache
-                    )
-                    df_modelos_inline = ler_aba_opcional(
-                        'modelos_treino', COLUNAS_MODELOS_TREINO, ler_sem_cache
-                    )
-                    df_historico_inline = ler_aba_opcional(
-                        'historico_protocolos', COLUNAS_HISTORICO_PROTOCOLOS, ler_sem_cache
-                    )
-                    aba_mod_inline, aba_cop_inline, aba_hist_inline, aba_bib_inline = st.tabs([
-                        'Modelos', 'Copiar de aluno', 'Histórico', 'Biblioteca'
-                    ])
-                    with aba_mod_inline:
-                        render_aba_modelos_treino(
-                            df_modelos_inline, email_vinculado, conn, ler_planilha.clear, permitir_carregar=True
-                        )
-                    with aba_cop_inline:
-                        render_aba_copiar_de_aluno(df_treinos_todos, df_alunos_coach, email_vinculado)
-                    with aba_hist_inline:
-                        render_aba_historico_protocolos(df_historico_inline, email_vinculado)
-                    with aba_bib_inline:
-                        render_aba_biblioteca_exercicios(
-                            df_biblioteca_inline, conn, ler_sem_cache, ler_planilha.clear,
-                            key_suffix='_inline', df_treinos=df_treinos_todos
-                        )
-
-                if st.session_state.get('montador_email') == email_vinculado:
-                    if df_biblioteca_inline is None:
-                        df_biblioteca_inline = ler_aba_opcional(
-                            'biblioteca_exercicios', COLUNAS_BIBLIOTECA_EXERCICIOS, ler_sem_cache
-                        )
-                    catalogo_inline = preparar_catalogo_exercicios(
-                        df_treinos_todos, df_biblioteca_inline
-                    )
-                    treino_em_edicao = str(st.session_state.get('montador_treino_nome', '') or 'Novo treino').strip()
-                    st.divider()
-                    st.markdown(f"#### ✏️ Editando protocolo: {html.escape(treino_em_edicao)}")
-                    st.caption("Edite direto na tabela e clique em publicar quando estiver pronto.")
-                    render_editor_protocolo(
-                        email_vinculado,
-                        nome_sel,
-                        catalogo_inline,
-                        conn,
-                        ler_sem_cache,
-                        ler_planilha.clear,
-                        df_treinos_todos=df_treinos_todos,
-                        fechar_ao_publicar=True
-                    )
-            except Exception as e:
-                if erro_quota_google(e):
-                    st.warning("O Google Sheets está temporariamente ocupado. Aguarde cerca de um minuto e tente novamente.")
-                else:
-                    st.warning(f"Não foi possível carregar o protocolo de treino: {e}")
-
-            st.divider()
-            render_secao_dieta_coach(
-                email_vinculado,
-                nome_sel,
-                df_alunos_coach,
-                conn,
-                ler_sem_cache,
-                ler_planilha.clear,
-            )
-
-            st.divider()
-            st.markdown("### 📋 Histórico de Check-ins")
-            try:
-                df_ci = ler_sem_cache("checkins")
-                if not df_ci.empty:
-                    df_ci['email'] = df_ci['email'].astype(str).str.strip().str.lower()
-                    df_ci['data'] = parse_data_br(df_ci['data'])
-                    df_ci = df_ci.dropna(subset=['data'])
-                    df_f = df_ci[df_ci['email'] == email_vinculado].sort_values('data')
-                    if not df_f.empty:
-                        colunas_principais_ci = [
-                            "data", "peso", "adesao_semana", "intensidade_treinos",
-                            "sono_medio_horas", "recuperacao_pos_treino", "estresse_rotina",
-                            "nivel_dor", "dor_desconforto", "performance_semana", "feedback"
-                        ]
-                        colunas_exibir_ci = [c for c in colunas_principais_ci if c in df_f.columns]
-                        for col_legado in ("periodo_cansaco", "horario_maior_fome"):
-                            if col_legado in df_f.columns:
-                                vals = df_f[col_legado].dropna().astype(str).str.strip()
-                                if (vals != "").any() and (vals.str.lower() != "nan").any():
-                                    colunas_exibir_ci.append(col_legado)
-                        st.dataframe(
-                            df_f.sort_values('data', ascending=False)[colunas_exibir_ci],
-                            column_config={
-                                "data": st.column_config.DateColumn("Data", format="DD/MM/YYYY"),
-                                "peso": st.column_config.NumberColumn("Peso (kg)", format="%.1f"),
-                                "adesao_semana": "Adesão",
-                                "intensidade_treinos": "Intensidade",
-                                "sono_medio_horas": st.column_config.NumberColumn("Sono (h)", format="%.1f"),
-                                "recuperacao_pos_treino": "Recuperação",
-                                "estresse_rotina": "Estresse",
-                                "nivel_dor": "Nível de dor",
-                                "dor_desconforto": "Local da dor",
-                                "performance_semana": st.column_config.NumberColumn("Nota (0-10)"),
-                                "feedback": "Resumo da semana",
-                                "periodo_cansaco": "Maior cansaço",
-                                "horario_maior_fome": "Horário de maior fome",
-                            },
-                            hide_index=True,
-                            use_container_width=True
-                        )
-                    else:
-                        st.info(f"Nenhum check-in para {nome_sel}.")
-                else:
-                    st.info("Aba de check-ins está vazia.")
-            except Exception as e:
-                st.error(f"Erro check-ins: {e}")
-
-            st.divider()
-            st.markdown("### 📄 Relatório Mensal")
-            mes_opcoes_relatorio = {m.strftime('%m/%Y'): m for m in meses_disponiveis}
-            mes_relatorio_label = st.selectbox('Mês do relatório:', list(mes_opcoes_relatorio.keys()), key=f'coach_mes_relatorio_{email_vinculado}')
-            periodo_relatorio = mes_opcoes_relatorio[mes_relatorio_label].to_timestamp()
-            inicio_relatorio = periodo_relatorio
-            fim_relatorio = periodo_relatorio + pd.DateOffset(months=1)
-            df_relatorio_treinos = df_aluno[(df_aluno['data'] >= inicio_relatorio) & (df_aluno['data'] < fim_relatorio)].copy() if not df_aluno.empty else pd.DataFrame()
-            try:
-                df_ci_relatorio = ler_sem_cache("checkins")
-                if not df_ci_relatorio.empty:
-                    df_ci_relatorio['email'] = df_ci_relatorio['email'].astype(str).str.strip().str.lower()
-                    df_ci_relatorio['data'] = parse_data_br(df_ci_relatorio['data'])
-                    df_ci_relatorio = df_ci_relatorio.dropna(subset=['data'])
-                    df_ci_relatorio = df_ci_relatorio[
-                        (df_ci_relatorio['email'] == email_vinculado) &
-                        (df_ci_relatorio['data'] >= inicio_relatorio) &
-                        (df_ci_relatorio['data'] < fim_relatorio)
-                    ].copy()
-                else:
-                    df_ci_relatorio = pd.DataFrame()
-            except:
-                df_ci_relatorio = pd.DataFrame()
-
-            feedback_automatico = gerar_feedback_mensal(
-                nome_sel,
-                periodo_relatorio,
-                df_relatorio_treinos,
-                df_ci_relatorio
-            )
-            observacoes_relatorio = st.text_area(
-                'Feedback mensal:',
-                value=feedback_automatico,
-                height=260,
-                help='O texto é gerado pelos dados do mês e pode ser revisado antes do download.',
-                key=f'feedback_relatorio_{email_vinculado}_{mes_relatorio_label}'
-            )
-            relatorio_html = gerar_relatorio_mensal_html(
-                nome_sel,
-                email_vinculado,
-                periodo_relatorio,
-                df_relatorio_treinos,
-                df_ci_relatorio,
-                observacoes_relatorio
-            )
-            relatorio_pdf = gerar_relatorio_mensal_pdf(
-                nome_sel,
-                email_vinculado,
-                periodo_relatorio,
-                df_relatorio_treinos,
-                df_ci_relatorio,
-                observacoes_relatorio
-            )
-            base_nome_arquivo = f"relatorio_{nome_sel.lower().replace(' ', '_')}_{mes_relatorio_label.replace('/', '-')}"
-            col_dl_pdf, col_dl_html = st.columns(2)
-            with col_dl_pdf:
-                if relatorio_pdf is not None:
-                    st.download_button(
-                        '📥 Baixar relatório (PDF)',
-                        data=relatorio_pdf,
-                        file_name=f"{base_nome_arquivo}.pdf",
-                        mime='application/pdf',
-                        use_container_width=True,
-                        type='primary',
-                        key=f'download_relatorio_pdf_{email_vinculado}_{mes_relatorio_label}'
-                    )
-                else:
-                    st.info("Instale `reportlab` para habilitar a exportação em PDF.")
-            with col_dl_html:
-                st.download_button(
-                    '🌐 Baixar relatório (HTML)',
-                    data=relatorio_html.encode('utf-8'),
-                    file_name=f"{base_nome_arquivo}.html",
-                    mime='text/html',
-                    use_container_width=True,
-                    key=f'download_relatorio_{email_vinculado}_{mes_relatorio_label}'
-                )
-
-            st.divider()
-            st.markdown('### 💳 Registrar Pagamento')
-            confirmacao_pagamento = st.session_state.pop('pagamento_confirmado', None)
-            if confirmacao_pagamento:
-                st.success(confirmacao_pagamento)
-                st.toast('Pagamento registrado com sucesso!', icon='✅')
-            try:
-                df_pag = carregar_pagamentos_seguro()
-                linha_aluno_pag = df_alunos_coach[df_alunos_coach['email'] == email_vinculado].iloc[0]
-
-                col_data_pago, col_btn_pago = st.columns([2, 1])
-                with col_data_pago:
-                    data_pago = st.date_input('Data do pagamento', value=agora_brasilia().date(), key=f'data_pago_{email_vinculado}')
-                with col_btn_pago:
-                    st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
-                    if st.button('PAGO', key=f'btn_pago_{email_vinculado}', use_container_width=True):
-                        df_pag_atualizado = registrar_pagamento_aluno(df_pag, linha_aluno_pag, data_pago)
-                        conn.update(worksheet='pagamentos', data=df_pag_atualizado)
-                        st.session_state.pagamento_confirmado = (
-                            f'Pagamento de {nome_sel} registrado com sucesso em '
-                            f'{data_pago.strftime("%d/%m/%Y")}.'
-                        )
-                        ler_planilha.clear()
-                        st.rerun()
-                    st.markdown('</div>', unsafe_allow_html=True)
-
-                st.caption('O botão PAGO registra ou atualiza o pagamento do aluno selecionado no mês da data informada.')
-            except Exception as e:
-                if erro_quota_google(e):
-                    st.warning(
-                        "O Google Sheets atingiu o limite temporário de leituras. Aguarde cerca de 60 segundos "
-                        "e atualize a página. Se você já clicou em PAGO, confira o status antes de clicar novamente."
-                    )
-                else:
-                    st.error(f'Erro ao registrar pagamento: {e}')
+                        except Exception as e:
+                            st.error(f'Não foi possível atualizar o acesso: {e}')
 
     # ==========================================================
     # ÁREA DO ATLETA
