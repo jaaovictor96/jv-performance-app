@@ -21,6 +21,10 @@ from taco_base import (
     calcular_gramas_equivalentes,
     calcular_macros_alimento,
     carregar_tabela_alimentos,
+    formatar_quantidade_alimento,
+    passo_unidade_alimento,
+    pluralizar_unidade,
+    tem_unidade_caseira,
 )
 from utilitarios import _formatar_numero_br, agora_brasilia, erro_quota_google
 
@@ -34,7 +38,8 @@ COLUNAS_DIETA_PLANOS = [
     "observacoes", "atualizado_em",
 ]
 COLUNAS_ALIMENTOS_EXTRAS = [
-    "alimento", "grupo", "kcal_100g", "prot_100g", "carb_100g", "gord_100g", "criado_em",
+    "alimento", "grupo", "kcal_100g", "prot_100g", "carb_100g", "gord_100g",
+    "unidade_nome", "gramas_unidade", "passo_unidade", "criado_em",
 ]
 COLUNAS_DIETA_MODELOS = [
     "modelo_nome", "refeicao_ordem", "refeicao_nome", "horario", "opcao_nome",
@@ -42,7 +47,7 @@ COLUNAS_DIETA_MODELOS = [
     "observacoes", "criado_em",
 ]
 COLUNAS_REFEICAO_EDITOR = [
-    "alimento", "gramas", "grupo", "kcal", "prot", "carb", "gord", "observacoes",
+    "alimento", "medida", "gramas", "grupo", "kcal", "prot", "carb", "gord", "observacoes",
 ]
 REFEICOES_SUGERIDAS = [
     "Café da Manhã",
@@ -299,11 +304,12 @@ def _opcoes_da_refeicao_rascunho(
     return ordenadas or ["Opção 1"]
 
 
-def _preparar_tabela_editor_opcao(df_op: pd.DataFrame | None) -> pd.DataFrame:
+def _preparar_tabela_editor_opcao(df_op: pd.DataFrame | None, indice_taco: dict | None = None) -> pd.DataFrame:
     """Prepara DataFrame com tipos corretos para st.data_editor (inclusive quando vazio)."""
     if df_op is None or df_op.empty:
         return pd.DataFrame({
             "alimento": pd.Series(dtype="object"),
+            "medida": pd.Series(dtype="object"),
             "gramas": pd.Series(dtype="float64"),
             "grupo": pd.Series(dtype="object"),
             "kcal": pd.Series(dtype="float64"),
@@ -313,11 +319,29 @@ def _preparar_tabela_editor_opcao(df_op: pd.DataFrame | None) -> pd.DataFrame:
             "observacoes": pd.Series(dtype="object"),
         })
     base = dataframe_com_colunas(df_op, COLUNAS_REFEICAO_EDITOR)[COLUNAS_REFEICAO_EDITOR].copy()
-    for col in ("alimento", "grupo", "observacoes"):
+    for col in ("alimento", "medida", "grupo", "observacoes"):
         base[col] = base[col].apply(_limpar_texto)
     for col in ("gramas", "kcal", "prot", "carb", "gord"):
         base[col] = pd.to_numeric(base[col], errors="coerce").fillna(0.0).astype(float)
+    if indice_taco is not None:
+        base["medida"] = [
+            formatar_quantidade_alimento(
+                indice_taco.get(_limpar_texto(al).lower()), g, incluir_gramas=False
+            )
+            for al, g in zip(base["alimento"].tolist(), base["gramas"].tolist())
+        ]
     return base.reset_index(drop=True)
+
+
+def _carregar_indice_para_dieta(df_aluno: pd.DataFrame | None, ler_sem_cache) -> dict[str, dict]:
+    """Carrega índice TACO (e alimentos personalizados apenas se houver alimento fora da TACO)."""
+    indice_base = _indice_alimentos(carregar_tabela_alimentos(None))
+    if df_aluno is not None and not df_aluno.empty and "alimento" in df_aluno.columns:
+        nomes_aluno = {_limpar_texto(a).lower() for a in df_aluno["alimento"].tolist() if _limpar_texto(a)}
+        if any(nome not in indice_base for nome in nomes_aluno):
+            df_extras = ler_aba_opcional(ABA_ALIMENTOS_EXTRAS, COLUNAS_ALIMENTOS_EXTRAS, ler_sem_cache)
+            return _indice_alimentos(carregar_tabela_alimentos(df_extras))
+    return indice_base
 
 
 def _opcoes_alimentos_editor(df_taco: pd.DataFrame, df_referencia: pd.DataFrame | None = None) -> list[str]:
@@ -389,6 +413,7 @@ def _aplicar_delta_data_editor(tabela_base: pd.DataFrame, delta: dict | None) ->
                 continue
             item = {
                 "alimento": _limpar_texto(row_dict.get("alimento", "")),
+                "medida": "",
                 "gramas": _numero_ou_padrao(row_dict.get("gramas", 100.0), 100.0),
                 "grupo": _limpar_texto(row_dict.get("grupo", "")),
                 "kcal": _numero_ou_padrao(row_dict.get("kcal", 0.0), 0.0),
@@ -894,7 +919,18 @@ def _render_aba_tabela_taco(
         termo = _limpar_texto(busca).lower()
         filtrado = filtrado[filtrado["alimento"].str.lower().str.contains(termo, regex=False)]
 
-    exibir = filtrado.rename(columns={
+    exibir = filtrado.copy()
+    exibir["Medida padrão"] = [
+        (
+            f"1 {_limpar_texto(r.get('unidade_nome', ''))} = {_formatar_gramas(r.get('gramas_unidade', 0))}"
+            if tem_unidade_caseira(r.to_dict())
+            else "-"
+        )
+        for _, r in exibir.iterrows()
+    ]
+    exibir = exibir[
+        ["alimento", "grupo", "Medida padrão", "kcal_100g", "prot_100g", "carb_100g", "gord_100g", "origem"]
+    ].rename(columns={
         "alimento": "Alimento",
         "grupo": "Grupo",
         "kcal_100g": "Kcal (100g)",
@@ -918,10 +954,29 @@ def _render_aba_tabela_taco(
                 carb_100 = st.number_input("Carb (g) / 100g", min_value=0.0, step=0.5)
             with c4:
                 gord_100 = st.number_input("Gord (g) / 100g", min_value=0.0, step=0.5)
+            cu1, cu2, cu3 = st.columns([1.4, 1, 1.2])
+            with cu1:
+                unidade_custom = st.text_input(
+                    "Unidade caseira (opcional)",
+                    placeholder="Ex.: scoop, unidade, fatia",
+                )
+            with cu2:
+                gramas_un_custom = st.number_input(
+                    "Peso de 1 un. (g)",
+                    min_value=0.0,
+                    step=1.0,
+                    help="Deixe 0 para usar somente em gramas.",
+                )
+            with cu3:
+                st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+                permite_meia = st.checkbox("Permitir 0,5 un.", value=False)
             if st.form_submit_button("Salvar alimento personalizado", use_container_width=True):
                 nome_limpo = _limpar_texto(nome_al)
+                un_limpa = _limpar_texto(unidade_custom)
                 if not nome_limpo:
                     st.warning("Informe o nome do alimento.")
+                elif un_limpa and float(gramas_un_custom) <= 0:
+                    st.warning("Informe o peso em gramas de 1 unidade (ou deixe a unidade em branco).")
                 else:
                     atual = dataframe_com_colunas(
                         _garantir_aba_dieta(ABA_ALIMENTOS_EXTRAS, COLUNAS_ALIMENTOS_EXTRAS, conn, ler_sem_cache, limpar_cache),
@@ -935,6 +990,9 @@ def _render_aba_tabela_taco(
                         "prot_100g": round(float(prot_100), 1),
                         "carb_100g": round(float(carb_100), 1),
                         "gord_100g": round(float(gord_100), 1),
+                        "unidade_nome": un_limpa if float(gramas_un_custom) > 0 else "",
+                        "gramas_unidade": round(float(gramas_un_custom), 1) if un_limpa else 0.0,
+                        "passo_unidade": 0.5 if (un_limpa and float(gramas_un_custom) > 0 and permite_meia) else 1.0,
                         "criado_em": agora_brasilia().strftime("%d/%m/%Y %H:%M"),
                     }])
                     conn.update(
@@ -1450,7 +1508,7 @@ def _render_editor_dieta_coach(
             st.rerun()
 
     # --- 3. TABELA EDITÁVEL DA OPÇÃO ATUAL ---
-    tabela_base = _preparar_tabela_editor_opcao(df_op_atual)
+    tabela_base = _preparar_tabela_editor_opcao(df_op_atual, indice_taco)
     opcoes_alimento_tabela = _opcoes_alimentos_editor(df_taco, tabela_base)
     editor_key = f"data_editor_dieta_{email_vinculado}_{refeicao_ativa or '__nova__'}_{opcao_ativa}_{versao}"
     edited_slice = st.data_editor(
@@ -1461,7 +1519,8 @@ def _render_editor_dieta_coach(
         hide_index=True,
         column_config={
             "alimento": st.column_config.SelectboxColumn("Alimento", options=opcoes_alimento_tabela, width="medium"),
-            "gramas": st.column_config.NumberColumn("Qtd (g)", min_value=1.0, step=5.0, format="%.0f", default=100.0),
+            "medida": st.column_config.TextColumn("Medida", disabled=True, width="small"),
+            "gramas": st.column_config.NumberColumn("Qtd (g)", min_value=1.0, step=5.0, format="%.1f", default=100.0),
             "grupo": st.column_config.TextColumn("Grupo", disabled=True),
             "kcal": st.column_config.NumberColumn("Kcal", disabled=True, format="%.0f"),
             "prot": st.column_config.NumberColumn("Prot (g)", disabled=True, format="%.1f"),
@@ -1571,20 +1630,49 @@ def _render_editor_dieta_coach(
         )
 
     info_al_sel = indice_taco.get(str(alimento_sel or "").lower(), {})
+    al_tem_unidade = tem_unidade_caseira(info_al_sel)
+    g_por_un = float(info_al_sel.get("gramas_unidade", 0.0) or 0.0) if al_tem_unidade else 0.0
+    passo_un = passo_unidade_alimento(info_al_sel) if al_tem_unidade else 1.0
+    un_singular = _limpar_texto(info_al_sel.get("unidade_nome", ""))
+    un_plural = _limpar_texto(info_al_sel.get("unidade_plural", "")) or pluralizar_unidade(un_singular)
+
     chave_gramas = f"dieta_add_gramas_{email_vinculado}"
-    if chave_gramas not in st.session_state:
-        st.session_state[chave_gramas] = 100.0
+    chave_unidades = f"dieta_add_unidades_{email_vinculado}"
+    chave_modo = f"dieta_add_modo_{email_vinculado}"
+    chave_ultimo_al = f"dieta_add_ultimo_al_{email_vinculado}"
+
+    al_atual_norm = _limpar_texto(alimento_sel).lower()
+    if st.session_state.get(chave_ultimo_al) != al_atual_norm:
+        st.session_state[chave_ultimo_al] = al_atual_norm
+        if al_tem_unidade:
+            un_padrao = 2.0 if (g_por_un <= 60.0 and passo_un >= 1.0) else 1.0
+            st.session_state[chave_modo] = "Unidade"
+            st.session_state[chave_unidades] = float(un_padrao)
+            st.session_state[chave_gramas] = round(float(un_padrao) * g_por_un, 1)
+        else:
+            st.session_state[chave_gramas] = 100.0
+    else:
+        if chave_gramas not in st.session_state:
+            st.session_state[chave_gramas] = 100.0
+        if al_tem_unidade and chave_unidades not in st.session_state:
+            un_ini = max(passo_un, round((float(st.session_state[chave_gramas]) / g_por_un) / passo_un) * passo_un)
+            st.session_state[chave_unidades] = float(un_ini)
+        if al_tem_unidade and chave_modo not in st.session_state:
+            st.session_state[chave_modo] = "Unidade"
 
     # Calculadora de equivalência TACO para substituir alimentos da opção base
     if not df_op1.empty and info_al_sel:
-        with st.expander(f"⚖️ Calcular gramas equivalentes à {op_base_nome} pela TACO", expanded=(opcao_ativa != op_base_nome)):
+        with st.expander(f"⚖️ Calcular quantidade equivalente à {op_base_nome} pela TACO", expanded=(opcao_ativa != op_base_nome)):
             itens_op1 = df_op1["alimento"].tolist()
             c_eq1, c_eq2, c_eq3 = st.columns([2, 1.3, 1.2])
             with c_eq1:
                 idx_ref_eq = st.selectbox(
                     f"Substituindo qual item da {op_base_nome}?",
                     list(range(len(itens_op1))),
-                    format_func=lambda i: f"{itens_op1[i]} ({_formatar_gramas(df_op1.iloc[i]['gramas'])})",
+                    format_func=lambda i: (
+                        f"{itens_op1[i]} ("
+                        f"{formatar_quantidade_alimento(indice_taco.get(_limpar_texto(itens_op1[i]).lower()), df_op1.iloc[i]['gramas'])})"
+                    ),
                     key=f"dieta_eq_item_{email_vinculado}_{refeicao_ativa}_{versao}",
                 )
             with c_eq2:
@@ -1616,15 +1704,42 @@ def _render_editor_dieta_coach(
                             "carb_100g": float(row_orig_op1.get("carb", 0.0) or 0.0) * fator_100,
                             "gord_100g": float(row_orig_op1.get("gord", 0.0) or 0.0) * fator_100,
                         }
-                    gramas_sug = calcular_gramas_equivalentes(
+                    gramas_sug = float(calcular_gramas_equivalentes(
                         info_orig, gramas_orig_op1, info_al_sel, criterio=criterio_eq
-                    )
-                    st.session_state[chave_gramas] = float(gramas_sug)
+                    ))
+                    st.session_state[chave_gramas] = gramas_sug
+                    if al_tem_unidade and g_por_un > 0:
+                        un_sug = max(passo_un, round((gramas_sug / g_por_un) / passo_un) * passo_un)
+                        st.session_state[chave_unidades] = float(un_sug)
                     st.rerun()
 
-    c_q1, c_q2, c_q3 = st.columns([1, 2, 1.2])
+    modo_entrada = "Gramas"
+    if al_tem_unidade:
+        modo_entrada = st.radio(
+            f"Informar quantidade ({un_singular} = {_formatar_gramas(g_por_un)}):",
+            ["Unidade", "Gramas"],
+            horizontal=True,
+            key=chave_modo,
+        )
+
+    c_q1, c_q2, c_q3 = st.columns([1.1, 1.9, 1.2])
     with c_q1:
-        gramas_add = st.number_input("Quantidade (g)", min_value=1.0, step=5.0, key=chave_gramas)
+        if al_tem_unidade and modo_entrada == "Unidade":
+            qtd_un = st.number_input(
+                f"Qtd ({un_plural})",
+                min_value=float(passo_un),
+                step=float(passo_un),
+                format="%.1f" if passo_un < 1.0 else "%.0f",
+                key=chave_unidades,
+            )
+            gramas_add = round(float(qtd_un) * g_por_un, 1)
+            st.session_state[chave_gramas] = gramas_add
+        else:
+            gramas_add = float(st.number_input("Quantidade (g)", min_value=1.0, step=5.0, key=chave_gramas))
+            if al_tem_unidade and g_por_un > 0:
+                st.session_state[chave_unidades] = float(
+                    max(passo_un, round((gramas_add / g_por_un) / passo_un) * passo_un)
+                )
     with c_q2:
         obs_add = st.text_input("Observação (opcional)", placeholder="Ex.: pesar cozido / sem óleo", key=f"dieta_add_obs_{email_vinculado}")
     with c_q3:
@@ -1666,8 +1781,9 @@ def _render_editor_dieta_coach(
 
     if info_al_sel:
         prev = calcular_macros_alimento(info_al_sel, gramas_add)
+        porcao_prev_txt = formatar_quantidade_alimento(info_al_sel, gramas_add, incluir_gramas=True)
         st.caption(
-            f"Prévia da porção ({_formatar_gramas(gramas_add)}): "
+            f"Prévia da porção ({porcao_prev_txt}): "
             f"**{_formatar_numero_br(prev['kcal'], 0)} kcal** · "
             f"P {_formatar_numero_br(prev['prot'], 1)}g · "
             f"C {_formatar_numero_br(prev['carb'], 1)}g · "
@@ -1721,6 +1837,7 @@ def render_secao_dieta_coach(
         if df_aluno.empty:
             st.info("Nenhum plano alimentar cadastrado para este aluno.")
         else:
+            indice_visual = _carregar_indice_para_dieta(df_aluno, ler_sem_cache)
             resumo_base = _resumo_plano_base(df_aluno)
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Calorias (Opção 1)", f"{_formatar_numero_br(resumo_base['kcal'], 0)} kcal")
@@ -1734,7 +1851,7 @@ def render_secao_dieta_coach(
                 hora_txt = f" ({ref['horario']})" if ref["horario"] else ""
                 with st.expander(f"🍽️ {ref['ordem']}. {ref['nome']}{hora_txt} · {len(opcoes)} opção(ões)", expanded=(idx_ref == 0)):
                     for op in opcoes:
-                        df_op = df_ref[df_ref["opcao_nome"] == op]
+                        df_op = df_ref[df_ref["opcao_nome"] == op].copy()
                         m_op = resumir_macros(df_op)
                         st.markdown(
                             f"**{html.escape(op)}** — {_formatar_numero_br(m_op['kcal'], 0)} kcal "
@@ -1742,8 +1859,14 @@ def render_secao_dieta_coach(
                             f"C: {_formatar_numero_br(m_op['carb'], 1)}g · "
                             f"G: {_formatar_numero_br(m_op['gord'], 1)}g)"
                         )
+                        df_op["Medida"] = [
+                            formatar_quantidade_alimento(
+                                indice_visual.get(_limpar_texto(al).lower()), g, incluir_gramas=False
+                            )
+                            for al, g in zip(df_op["alimento"].tolist(), df_op["gramas"].tolist())
+                        ]
                         st.dataframe(
-                            df_op[["alimento", "gramas", "kcal", "prot", "carb", "gord", "observacoes"]].rename(columns={
+                            df_op[["alimento", "Medida", "gramas", "kcal", "prot", "carb", "gord", "observacoes"]].rename(columns={
                                 "alimento": "Alimento",
                                 "gramas": "Qtd (g)",
                                 "kcal": "Kcal",
@@ -1840,6 +1963,7 @@ def render_aba_dieta_aluno(email_aluno: str, ler_sem_cache):
         st.info("Seu plano alimentar ainda não foi cadastrado pelo coach.")
         return
 
+    indice_taco_aluno = _carregar_indice_para_dieta(df_aluno, ler_sem_cache)
     refeicoes = _refeicoes_ordenadas(df_aluno)
 
     # Calcula os totais com base nas escolhas atuais em st.session_state
@@ -1916,8 +2040,15 @@ def render_aba_dieta_aluno(email_aluno: str, ler_sem_cache):
 
         linhas_html = []
         for _, item in df_op.iterrows():
-            al_txt = html.escape(_limpar_texto(item.get("alimento", "")))
-            qtd_txt = html.escape(_formatar_gramas(item.get("gramas", 0)))
+            al_limpo = _limpar_texto(item.get("alimento", ""))
+            al_txt = html.escape(al_limpo)
+            qtd_txt = html.escape(
+                formatar_quantidade_alimento(
+                    indice_taco_aluno.get(al_limpo.lower()),
+                    item.get("gramas", 0),
+                    incluir_gramas=True,
+                )
+            )
             obs_txt = _limpar_texto(item.get("observacoes", ""))
             obs_html = f"<div class='pr-data' style='color:#888;'>{html.escape(obs_txt)}</div>" if obs_txt else ""
             macros_txt = (

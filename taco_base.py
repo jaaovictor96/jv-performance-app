@@ -1,4 +1,4 @@
-"""Base local de alimentos da Tabela TACO (4ª edição NEPA/UNICAMP) e utilitários de cálculo de macros."""
+"""Base local de alimentos da Tabela TACO (4ª edição NEPA/UNICAMP) e utilitários de cálculo de macros e medidas."""
 
 from __future__ import annotations
 
@@ -13,6 +13,50 @@ GRUPOS_ALIMENTOS = [
     "Gorduras",
     "Vegetais",
 ]
+
+# Medidas caseiras práticas: alimento (minúsculo) -> (singular, plural, gramas_por_unidade, passo_unidade)
+# passo_unidade = 1.0 para itens indivisíveis (ovos, claras, castanhas)
+# passo_unidade = 0.5 para itens divisíveis (pães, frutas inteiras, fatias, colheres, copos, potes)
+MEDIDAS_CASEIRAS_TACO: dict[str, tuple[str, str, float, float]] = {
+    # Ovos (indivisíveis)
+    "ovo de galinha inteiro cozido": ("unidade", "unidades", 50.0, 1.0),
+    "clara de ovo cozida": ("unidade", "unidades", 35.0, 1.0),
+    # Pães
+    "pão francês tradicional": ("unidade", "unidades", 50.0, 0.5),
+    "pão de forma integral": ("fatia", "fatias", 25.0, 0.5),
+    # Frutas inteiras
+    "banana nanica crua": ("unidade", "unidades", 85.0, 0.5),
+    "banana prata crua": ("unidade", "unidades", 65.0, 0.5),
+    "maçã fuji com casca crua": ("unidade", "unidades", 130.0, 0.5),
+    "laranja pêra crua": ("unidade", "unidades", 140.0, 0.5),
+    "pêra williams crua": ("unidade", "unidades", 130.0, 0.5),
+    "kiwi cru": ("unidade", "unidades", 75.0, 0.5),
+    # Fatias de queijos e frios
+    "peito de peru assado sem pele": ("fatia", "fatias", 20.0, 0.5),
+    "queijo minas frescal": ("fatia", "fatias", 30.0, 0.5),
+    "queijo ricota": ("fatia", "fatias", 30.0, 0.5),
+    "queijo mussarela": ("fatia", "fatias", 20.0, 0.5),
+    # Colheres
+    "azeite de oliva extra virgem": ("col. sopa", "col. sopa", 8.0, 0.5),
+    "manteiga com sal": ("col. chá", "col. chá", 5.0, 0.5),
+    "pasta de amendoim integral": ("col. sopa", "col. sopa", 15.0, 0.5),
+    "requeijão cremoso": ("col. sopa", "col. sopa", 20.0, 0.5),
+    "queijo cottage magro": ("col. sopa", "col. sopa", 25.0, 0.5),
+    "mel de abelha": ("col. sopa", "col. sopa", 15.0, 0.5),
+    "aveia em flocos crua": ("col. sopa", "col. sopa", 15.0, 0.5),
+    "semente de chia": ("col. sopa", "col. sopa", 15.0, 0.5),
+    "semente de linhaça": ("col. sopa", "col. sopa", 15.0, 0.5),
+    "tapioca (goma hidratada)": ("col. sopa", "col. sopa", 20.0, 0.5),
+    # Oleaginosas (indivisíveis)
+    "castanha-do-brasil (pará) crua": ("unidade", "unidades", 4.0, 1.0),
+    "castanha-de-caju torrada": ("unidade", "unidades", 3.0, 1.0),
+    "nozes cruas": ("unidade", "unidades", 5.0, 1.0),
+    # Líquidos e potes
+    "leite desnatado uht": ("copo", "copos", 200.0, 0.5),
+    "leite integral uht": ("copo", "copos", 200.0, 0.5),
+    "iogurte natural integral": ("pote", "potes", 170.0, 0.5),
+    "iogurte natural desnatado": ("pote", "potes", 170.0, 0.5),
+}
 
 # Valores nutricionais por 100 g de parte comestível (kcal, proteínas, carboidratos, lipídios).
 ALIMENTOS_TACO = [
@@ -104,34 +148,143 @@ ALIMENTOS_TACO = [
     {"alimento": "Tomate cru", "grupo": "Vegetais", "kcal_100g": 15.0, "prot_100g": 1.1, "carb_100g": 3.1, "gord_100g": 0.2},
 ]
 
+# Enriquecimento automático da base embutida com metadados de medida caseira.
+for _item_taco in ALIMENTOS_TACO:
+    _med = MEDIDAS_CASEIRAS_TACO.get(_item_taco["alimento"].strip().lower())
+    if _med:
+        _item_taco["unidade_nome"] = _med[0]
+        _item_taco["unidade_plural"] = _med[1]
+        _item_taco["gramas_unidade"] = _med[2]
+        _item_taco["passo_unidade"] = _med[3]
+    else:
+        _item_taco["unidade_nome"] = ""
+        _item_taco["unidade_plural"] = ""
+        _item_taco["gramas_unidade"] = 0.0
+        _item_taco["passo_unidade"] = 1.0
+
+
+def pluralizar_unidade(unidade_nome: str) -> str:
+    """Gera forma plural simples para unidades caseiras cadastradas pelo coach."""
+    texto = str(unidade_nome or "").strip()
+    if not texto:
+        return ""
+    baixo = texto.lower()
+    especiais = {
+        "unidade": "unidades",
+        "un": "un",
+        "un.": "un.",
+        "fatia": "fatias",
+        "scoop": "scoops",
+        "dosador": "dosadores",
+        "colher": "colheres",
+        "colher de sopa": "colheres de sopa",
+        "colher de chá": "colheres de chá",
+        "col. sopa": "col. sopa",
+        "col. chá": "col. chá",
+        "copo": "copos",
+        "pote": "potes",
+        "xícara": "xícaras",
+        "xicara": "xicaras",
+        "barra": "barras",
+        "pacote": "pacotes",
+        "porção": "porções",
+        "porcao": "porcoes",
+        "concha": "conchas",
+        "escumadeira": "escumadeiras",
+    }
+    if baixo in especiais:
+        return especiais[baixo]
+    if baixo.endswith("s") or "." in baixo or "(" in baixo:
+        return texto
+    if baixo.endswith("r"):
+        return texto + "es"
+    return texto + "s"
+
+
+def _texto_limpo_unidade(valor) -> str:
+    if valor is None:
+        return ""
+    try:
+        if pd.isna(valor):
+            return ""
+    except Exception:
+        pass
+    texto = str(valor).strip()
+    return "" if texto.lower() in ("nan", "none", "<na>") else texto
+
+
+def _float_seguro(valor, padrao: float = 0.0) -> float:
+    if valor is None:
+        return float(padrao)
+    try:
+        if pd.isna(valor):
+            return float(padrao)
+    except Exception:
+        pass
+    try:
+        return float(valor)
+    except (TypeError, ValueError):
+        return float(padrao)
+
+
+def tem_unidade_caseira(info_alimento) -> bool:
+    """Indica se o alimento possui medida caseira válida configurada."""
+    if not info_alimento or not isinstance(info_alimento, dict):
+        return False
+    nome = _texto_limpo_unidade(info_alimento.get("unidade_nome", ""))
+    g_un = _float_seguro(info_alimento.get("gramas_unidade", 0.0), 0.0)
+    return bool(nome and g_un > 0.0)
+
+
+def passo_unidade_alimento(info_alimento) -> float:
+    """Retorna o passo de arredondamento da unidade (1.0 indivisível ou 0.5 divisível)."""
+    passo = _float_seguro((info_alimento or {}).get("passo_unidade", 1.0), 1.0)
+    return 0.5 if 0.0 < passo <= 0.5 else 1.0
+
 
 def carregar_tabela_alimentos(df_personalizados: pd.DataFrame | None = None) -> pd.DataFrame:
     """Combina a base TACO embutida com alimentos personalizados cadastrados pelo coach."""
+    colunas_saida = [
+        "alimento", "grupo", "kcal_100g", "prot_100g", "carb_100g", "gord_100g",
+        "unidade_nome", "unidade_plural", "gramas_unidade", "passo_unidade", "origem",
+    ]
     base = pd.DataFrame(ALIMENTOS_TACO).copy()
     base["origem"] = "TACO"
 
     if df_personalizados is not None and not df_personalizados.empty:
         extras = df_personalizados.copy()
-        for col in ("alimento", "grupo", "kcal_100g", "prot_100g", "carb_100g", "gord_100g"):
+        for col in ("alimento", "grupo", "unidade_nome", "unidade_plural"):
             if col not in extras.columns:
-                extras[col] = "" if col in ("alimento", "grupo") else 0.0
-        extras["alimento"] = extras["alimento"].fillna("").astype(str).str.strip()
-        extras["grupo"] = extras["grupo"].fillna("").astype(str).str.strip()
+                extras[col] = ""
+        for col in ("kcal_100g", "prot_100g", "carb_100g", "gord_100g", "gramas_unidade"):
+            if col not in extras.columns:
+                extras[col] = 0.0
+        if "passo_unidade" not in extras.columns:
+            extras["passo_unidade"] = 1.0
+
+        extras["alimento"] = extras["alimento"].apply(_texto_limpo_unidade)
+        extras["grupo"] = extras["grupo"].apply(_texto_limpo_unidade)
         extras.loc[extras["grupo"] == "", "grupo"] = "Outros"
-        for col in ("kcal_100g", "prot_100g", "carb_100g", "gord_100g"):
-            extras[col] = pd.to_numeric(extras[col], errors="coerce").fillna(0.0)
+        extras["unidade_nome"] = extras["unidade_nome"].apply(_texto_limpo_unidade)
+        extras["unidade_plural"] = extras.apply(
+            lambda r: _texto_limpo_unidade(r.get("unidade_plural", ""))
+            or pluralizar_unidade(_texto_limpo_unidade(r.get("unidade_nome", ""))),
+            axis=1,
+        )
+        for col in ("kcal_100g", "prot_100g", "carb_100g", "gord_100g", "gramas_unidade"):
+            extras[col] = pd.to_numeric(extras[col], errors="coerce").fillna(0.0).clip(lower=0.0)
+        extras["passo_unidade"] = pd.to_numeric(extras["passo_unidade"], errors="coerce").fillna(1.0)
+        extras["passo_unidade"] = extras["passo_unidade"].apply(lambda v: 0.5 if 0.0 < float(v) <= 0.5 else 1.0)
         extras = extras[extras["alimento"] != ""].copy()
         extras["origem"] = "Personalizado"
+
         if not extras.empty:
-            combinado = pd.concat(
-                [base, extras[["alimento", "grupo", "kcal_100g", "prot_100g", "carb_100g", "gord_100g", "origem"]]],
-                ignore_index=True,
-            )
+            combinado = pd.concat([base[colunas_saida], extras[colunas_saida]], ignore_index=True)
             combinado["_chave"] = combinado["alimento"].str.lower()
             combinado = combinado.drop_duplicates(subset=["_chave"], keep="last").drop(columns=["_chave"])
             return combinado.sort_values(["grupo", "alimento"], key=lambda s: s.astype(str).str.lower()).reset_index(drop=True)
 
-    return base.sort_values(["grupo", "alimento"], key=lambda s: s.astype(str).str.lower()).reset_index(drop=True)
+    return base[colunas_saida].sort_values(["grupo", "alimento"], key=lambda s: s.astype(str).str.lower()).reset_index(drop=True)
 
 
 def calcular_macros_alimento(item_ou_row, gramas: float) -> dict:
@@ -169,12 +322,59 @@ def arredondar_gramas_praticas(gramas: float) -> int:
     return max(5, int(round(valor / 5.0) * 5))
 
 
+def arredondar_para_alimento(gramas: float, info_alimento=None) -> float:
+    """Arredonda porções respeitando unidades caseiras (1 em 1 indivisível; 0,5 em 0,5 divisível)."""
+    valor = max(1.0, float(gramas or 0.0))
+    if tem_unidade_caseira(info_alimento):
+        g_un = _float_seguro(info_alimento.get("gramas_unidade", 0.0), 0.0)
+        passo = passo_unidade_alimento(info_alimento)
+        unidades_exatas = valor / g_un
+        unidades_arred = max(passo, round(unidades_exatas / passo) * passo)
+        gramas_finais = round(unidades_arred * g_un, 1)
+        return float(int(round(gramas_finais))) if abs(gramas_finais - round(gramas_finais)) < 0.05 else gramas_finais
+    return float(arredondar_gramas_praticas(valor))
+
+
+def _fmt_num_curto(valor: float) -> str:
+    if abs(valor - round(valor)) < 0.05:
+        return str(int(round(valor)))
+    return f"{valor:.1f}".replace(".", ",")
+
+
+def formatar_quantidade_alimento(info_alimento, gramas: float, incluir_gramas: bool = True) -> str:
+    """Formata a porção em medida caseira (ex.: '3 unidades (150 g)') ou em gramas ('150 g')."""
+    g = max(0.0, _float_seguro(gramas, 0.0))
+    gramas_txt = f"{_fmt_num_curto(g)} g" if g > 0 else "-"
+
+    if not tem_unidade_caseira(info_alimento) or g <= 0:
+        return gramas_txt if incluir_gramas else "-"
+
+    g_un = _float_seguro(info_alimento.get("gramas_unidade", 0.0), 0.0)
+    singular = _texto_limpo_unidade(info_alimento.get("unidade_nome", ""))
+    plural = _texto_limpo_unidade(info_alimento.get("unidade_plural", "")) or pluralizar_unidade(singular)
+    qtd = g / g_un
+
+    qtd_meio = round(qtd * 2.0) / 2.0
+    if qtd_meio > 0 and abs(qtd - qtd_meio) <= 0.06:
+        prefixo = ""
+        qtd_exibir = qtd_meio
+    else:
+        prefixo = "≈ "
+        qtd_exibir = round(qtd, 1)
+
+    rotulo = singular if qtd_exibir <= 1.05 else plural
+    medida_txt = f"{prefixo}{_fmt_num_curto(qtd_exibir)} {rotulo}"
+    if incluir_gramas:
+        return f"{medida_txt} ({gramas_txt})"
+    return medida_txt
+
+
 def calcular_gramas_equivalentes(
     alimento_origem,
     gramas_origem: float,
     alimento_destino,
     criterio: str = "auto",
-) -> int:
+) -> float:
     """Calcula quantos gramas do alimento substituto igualam o macro-alvo ou calorias da origem."""
     macros_origem = calcular_macros_alimento(alimento_origem, gramas_origem)
     modo = criterio_padrao_grupo(alimento_origem.get("grupo", "")) if criterio == "auto" else criterio
@@ -194,7 +394,7 @@ def calcular_gramas_equivalentes(
         alvo = float(macros_origem.get("kcal", 0.0) or 0.0)
         densidade_dest = float(alimento_destino.get("kcal_100g", 0.0) or 0.0)
         if alvo <= 0 or densidade_dest <= 0:
-            return int(max(1, round(float(gramas_origem or 100.0))))
+            return arredondar_para_alimento(float(gramas_origem or 100.0), alimento_destino)
 
     gramas_exatas = (alvo / densidade_dest) * 100.0
-    return arredondar_gramas_praticas(gramas_exatas)
+    return arredondar_para_alimento(gramas_exatas, alimento_destino)

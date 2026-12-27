@@ -9,6 +9,7 @@ import pandas as pd
 from taco_base import (
     ALIMENTOS_TACO,
     arredondar_gramas_praticas,
+    arredondar_para_alimento,
     calcular_gramas_equivalentes,
     calcular_macros_alimento,
 )
@@ -68,7 +69,7 @@ _RECEITAS_BASE: dict[int, list[dict]] = {
             "refeicao_nome": "Café da Manhã",
             "horario": "07:30",
             "itens": [
-                ("Pão de forma integral", 65.0, "2 a 3 fatias", "Cuscuz de milho cozido", "carboidrato", "Peso cozido", "padrao"),
+                ("Pão de forma integral", 65.0, "Integral", "Cuscuz de milho cozido", "carboidrato", "Peso cozido", "padrao"),
                 ("Ovo de galinha inteiro cozido", 100.0, "Cozido ou mexido", "Queijo ricota", "proteina", "Fresco", "padrao"),
                 ("Clara de ovo cozida", 95.0, "Cozida ou mexida", "Peito de peru assado sem pele", "proteina", "Fatiado ou grelhado", "padrao"),
                 ("Mamão papaia cru", 160.0, "Sem casca", "Banana prata crua", "carboidrato", "In natura", "padrao"),
@@ -118,7 +119,7 @@ _RECEITAS_BASE: dict[int, list[dict]] = {
             "refeicao_nome": "Café da Manhã",
             "horario": "07:00",
             "itens": [
-                ("Pão de forma integral", 55.0, "2 fatias", "Cuscuz de milho cozido", "carboidrato", "Peso cozido", "padrao"),
+                ("Pão de forma integral", 55.0, "Integral", "Cuscuz de milho cozido", "carboidrato", "Peso cozido", "padrao"),
                 ("Ovo de galinha inteiro cozido", 95.0, "Cozido ou mexido", "Queijo ricota", "proteina", "Fresco", "padrao"),
                 ("Clara de ovo cozida", 75.0, "Cozida ou mexida", "Queijo cottage magro", "proteina", "Magro", "padrao"),
                 ("Mamão papaia cru", 130.0, "Sem casca", "Morango cru", "carboidrato", "In natura", "padrao"),
@@ -234,12 +235,12 @@ def _calcular_kcal_receita_base(num_refeicoes: int, indice: dict[str, dict]) -> 
     return total
 
 
-def _gramas_escaladas(gramas_base: float, fator: float, escala_modo: str) -> int:
+def _gramas_escaladas(gramas_base: float, fator: float, escala_modo: str, info_alimento=None) -> float:
     if escala_modo == "vegetal":
         # Mantém porções de vegetais realistas entre 1500 e 3000 kcal
         fator_veg = 0.65 + 0.35 * fator
-        return arredondar_gramas_praticas(max(30.0, min(150.0, gramas_base * fator_veg)))
-    return arredondar_gramas_praticas(gramas_base * fator)
+        return float(arredondar_gramas_praticas(max(30.0, min(150.0, gramas_base * fator_veg))))
+    return arredondar_para_alimento(gramas_base * fator, info_alimento)
 
 
 def _gerar_linhas_padrao(
@@ -274,7 +275,8 @@ def _gerar_linhas_padrao(
             itens_ref = []
             for spec in ref["itens"]:
                 alimento_op1, gramas_base, obs_op1, alimento_op2, criterio_op2, obs_op2, escala_modo = spec
-                g_op1 = _gramas_escaladas(gramas_base, fator_escala, escala_modo)
+                info1 = _buscar_alimento_taco(alimento_op1, indice)
+                g_op1 = _gramas_escaladas(gramas_base, fator_escala, escala_modo, info1)
                 itens_ref.append((alimento_op1, g_op1, obs_op1, alimento_op2, criterio_op2, obs_op2, escala_modo))
             blocos.append(itens_ref)
         return blocos
@@ -330,7 +332,7 @@ def _gerar_linhas_padrao(
             info1 = _buscar_alimento_taco(alimento_op1, indice)
             info2 = _buscar_alimento_taco(alimento_op2, indice)
             if str(info1["alimento"]).strip().lower() == str(info2["alimento"]).strip().lower():
-                g_op2 = int(g_op1)
+                g_op2 = float(g_op1)
             else:
                 g_op2 = calcular_gramas_equivalentes(info1, g_op1, info2, criterio=criterio_op2)
             m2 = calcular_macros_alimento(info2, g_op2)
@@ -436,11 +438,11 @@ def _escalar_linhas_para_kcal(
             saida.append(novo)
             continue
 
-        novas_gramas = float(arredondar_gramas_praticas(gramas_orig * fator))
-        novo["gramas"] = novas_gramas
-
         chave = _limpar_texto(row.get("alimento", "")).lower()
         info = indice.get(chave)
+        novas_gramas = float(arredondar_para_alimento(gramas_orig * fator, info))
+        novo["gramas"] = novas_gramas
+
         if info is not None:
             macros = calcular_macros_alimento(info, novas_gramas)
             if not _limpar_texto(novo.get("grupo", "")):
