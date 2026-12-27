@@ -8,6 +8,13 @@ import re
 import pandas as pd
 import streamlit as st
 
+from dieta_padroes import (
+    ESTRUTURAS_REFEICOES,
+    FAIXAS_CALORICAS_PADRAO,
+    escalar_dieta_para_kcal,
+    gerar_dieta_padrao,
+    resumo_padrao,
+)
 from montador import dataframe_com_colunas, ler_aba_opcional
 from taco_base import (
     GRUPOS_ALIMENTOS,
@@ -246,13 +253,342 @@ def _salvar_dieta_aluno_planilha(
     limpar_cache()
 
 
-def _carregar_editor_para_aluno(email_norm: str, df_aluno: pd.DataFrame):
-    st.session_state.dieta_editor_email = email_norm
-    st.session_state.dieta_editor_df = normalizar_dieta_df(df_aluno)
-    st.session_state.dieta_editor_versao = int(st.session_state.get("dieta_editor_versao", 0)) + 1
-    refs = _refeicoes_ordenadas(st.session_state.dieta_editor_df)
-    st.session_state.dieta_editor_refeicao = refs[0]["nome"] if refs else ""
+def _limpar_estado_editor_dieta():
+    """Limpa todo o estado auxiliar do editor de dieta ao fechar, salvar ou trocar aluno."""
+    st.session_state.dieta_editor_email = ""
+    st.session_state.dieta_editor_df = pd.DataFrame(columns=COLUNAS_DIETA_PLANOS)
+    st.session_state.dieta_editor_refeicao = ""
     st.session_state.dieta_editor_opcao = "Opção 1"
+    st.session_state.dieta_editor_refeicoes_rascunho = {}
+    st.session_state.dieta_editor_opcoes_rascunho = {}
+    st.session_state.dieta_editor_tabela_ctx = None
+    st.session_state.dieta_editor_versao = int(st.session_state.get("dieta_editor_versao", 0)) + 1
+
+
+def _refeicoes_do_rascunho(df_editor: pd.DataFrame, refeicoes_rascunho: dict | None = None) -> list[dict]:
+    """Combina refeições já presentes no DataFrame com refeições rascunho (ainda sem itens)."""
+    vistos = {r["nome"]: dict(r) for r in _refeicoes_ordenadas(df_editor)}
+    if isinstance(refeicoes_rascunho, dict):
+        for nome_raw, meta in refeicoes_rascunho.items():
+            nome = _limpar_texto(nome_raw)
+            if not nome:
+                continue
+            meta_dict = meta if isinstance(meta, dict) else {}
+            ordem = max(1, int(meta_dict.get("ordem", 1) or 1))
+            horario = _limpar_texto(meta_dict.get("horario", ""))
+            if nome not in vistos:
+                vistos[nome] = {"ordem": ordem, "nome": nome, "horario": horario}
+            else:
+                if not vistos[nome]["horario"] and horario:
+                    vistos[nome]["horario"] = horario
+    return sorted(vistos.values(), key=lambda x: (x["ordem"], x["nome"].lower()))
+
+
+def _opcoes_da_refeicao_rascunho(
+    df_ref: pd.DataFrame | None,
+    refeicao_nome: str,
+    opcoes_rascunho: dict | None = None,
+) -> list[str]:
+    """Retorna opções ordenadas de uma refeição incluindo opções rascunho ainda vazias."""
+    coletadas = []
+    if df_ref is not None and not df_ref.empty and "opcao_nome" in df_ref.columns:
+        coletadas.extend(df_ref["opcao_nome"].tolist())
+    if isinstance(opcoes_rascunho, dict) and refeicao_nome:
+        coletadas.extend(opcoes_rascunho.get(refeicao_nome, []) or [])
+    ordenadas = _opcoes_ordenadas(coletadas)
+    return ordenadas or ["Opção 1"]
+
+
+def _preparar_tabela_editor_opcao(df_op: pd.DataFrame | None) -> pd.DataFrame:
+    """Prepara DataFrame com tipos corretos para st.data_editor (inclusive quando vazio)."""
+    if df_op is None or df_op.empty:
+        return pd.DataFrame({
+            "alimento": pd.Series(dtype="object"),
+            "gramas": pd.Series(dtype="float64"),
+            "grupo": pd.Series(dtype="object"),
+            "kcal": pd.Series(dtype="float64"),
+            "prot": pd.Series(dtype="float64"),
+            "carb": pd.Series(dtype="float64"),
+            "gord": pd.Series(dtype="float64"),
+            "observacoes": pd.Series(dtype="object"),
+        })
+    base = dataframe_com_colunas(df_op, COLUNAS_REFEICAO_EDITOR)[COLUNAS_REFEICAO_EDITOR].copy()
+    for col in ("alimento", "grupo", "observacoes"):
+        base[col] = base[col].apply(_limpar_texto)
+    for col in ("gramas", "kcal", "prot", "carb", "gord"):
+        base[col] = pd.to_numeric(base[col], errors="coerce").fillna(0.0).astype(float)
+    return base.reset_index(drop=True)
+
+
+def _opcoes_alimentos_editor(df_taco: pd.DataFrame, df_referencia: pd.DataFrame | None = None) -> list[str]:
+    """Monta lista deduplicada de alimentos (TACO + personalizados + já presentes na tabela)."""
+    nomes = []
+    vistos = set()
+    for fonte in (df_taco, df_referencia):
+        if fonte is None or fonte.empty or "alimento" not in fonte.columns:
+            continue
+        for item in fonte["alimento"].tolist():
+            nome = _limpar_texto(item)
+            chave = nome.lower()
+            if nome and chave not in vistos:
+                vistos.add(chave)
+                nomes.append(nome)
+    return sorted(nomes, key=lambda s: s.lower())
+
+
+def _delta_tem_alteracoes(delta) -> bool:
+    """Verifica se o estado interno do st.data_editor possui alterações pendentes."""
+    if not isinstance(delta, dict):
+        return False
+    return bool(delta.get("edited_rows") or delta.get("added_rows") or delta.get("deleted_rows"))
+
+
+def _numero_ou_padrao(valor, padrao: float = 0.0) -> float:
+    if valor is None or pd.isna(valor):
+        return float(padrao)
+    num = pd.to_numeric(valor, errors="coerce")
+    return float(padrao) if pd.isna(num) else float(num)
+
+
+def _aplicar_delta_data_editor(tabela_base: pd.DataFrame, delta: dict | None) -> pd.DataFrame:
+    """Aplica o dicionário de alterações do st.data_editor sobre tabela_base."""
+    df_out = _preparar_tabela_editor_opcao(tabela_base)
+    if not _delta_tem_alteracoes(delta):
+        return df_out
+
+    edited_rows = delta.get("edited_rows") or {}
+    for idx_raw, changes in edited_rows.items():
+        try:
+            idx = int(idx_raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(df_out) and isinstance(changes, dict):
+            for col, val in changes.items():
+                if col in df_out.columns:
+                    if col in ("gramas", "kcal", "prot", "carb", "gord"):
+                        df_out.at[idx, col] = _numero_ou_padrao(val, 0.0)
+                    else:
+                        df_out.at[idx, col] = _limpar_texto(val)
+
+    deleted_indices = []
+    for idx_raw in (delta.get("deleted_rows") or []):
+        try:
+            idx = int(idx_raw)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(df_out):
+            deleted_indices.append(idx)
+    if deleted_indices:
+        df_out = df_out.drop(index=sorted(set(deleted_indices))).reset_index(drop=True)
+
+    added_rows = delta.get("added_rows") or []
+    if added_rows:
+        novas = []
+        for row_dict in added_rows:
+            if not isinstance(row_dict, dict):
+                continue
+            item = {
+                "alimento": _limpar_texto(row_dict.get("alimento", "")),
+                "gramas": _numero_ou_padrao(row_dict.get("gramas", 100.0), 100.0),
+                "grupo": _limpar_texto(row_dict.get("grupo", "")),
+                "kcal": _numero_ou_padrao(row_dict.get("kcal", 0.0), 0.0),
+                "prot": _numero_ou_padrao(row_dict.get("prot", 0.0), 0.0),
+                "carb": _numero_ou_padrao(row_dict.get("carb", 0.0), 0.0),
+                "gord": _numero_ou_padrao(row_dict.get("gord", 0.0), 0.0),
+                "observacoes": _limpar_texto(row_dict.get("observacoes", "")),
+            }
+            novas.append(item)
+        if novas:
+            df_out = pd.concat([df_out, pd.DataFrame(novas)], ignore_index=True)
+
+    return _preparar_tabela_editor_opcao(df_out)
+
+
+def _registrar_refeicao_e_opcao_rascunho(
+    refeicao_nome: str,
+    ordem: int,
+    horario: str,
+    opcao_nome: str = "Opção 1",
+):
+    """Garante que a refeição e a opção existam nos dicionários de rascunho da sessão."""
+    nome_ref = _limpar_texto(refeicao_nome)
+    nome_op = _limpar_texto(opcao_nome) or "Opção 1"
+    if not nome_ref:
+        return
+    refs_rasc = st.session_state.setdefault("dieta_editor_refeicoes_rascunho", {})
+    ops_rasc = st.session_state.setdefault("dieta_editor_opcoes_rascunho", {})
+    refs_rasc[nome_ref] = {
+        "ordem": max(1, int(ordem or 1)),
+        "horario": _limpar_texto(horario),
+    }
+    atuais = list(ops_rasc.get(nome_ref, []) or [])
+    if nome_op not in atuais:
+        atuais.append(nome_op)
+    ops_rasc[nome_ref] = _opcoes_ordenadas(atuais)
+
+
+def _renomear_ou_atualizar_refeicao(
+    df_editor: pd.DataFrame,
+    ref_antiga: str,
+    novo_nome: str,
+    novo_horario: str,
+    nova_ordem: int,
+    refeicoes_rascunho: dict,
+    opcoes_rascunho: dict,
+) -> pd.DataFrame:
+    """Atualiza nome, horário e ordem de uma refeição no DataFrame e nos rascunhos."""
+    nome_limpo = _limpar_texto(novo_nome)
+    horario_limpo = _limpar_texto(novo_horario)
+    ordem_int = max(1, int(nova_ordem or 1))
+    df_out = normalizar_dieta_df(df_editor)
+    if not df_out.empty:
+        mask_ref = df_out["refeicao_nome"] == ref_antiga
+        df_out.loc[mask_ref, "refeicao_nome"] = nome_limpo
+        df_out.loc[mask_ref, "horario"] = horario_limpo
+        df_out.loc[mask_ref, "refeicao_ordem"] = ordem_int
+        df_out = normalizar_dieta_df(df_out)
+
+    if ref_antiga != nome_limpo:
+        refeicoes_rascunho.pop(ref_antiga, None)
+    refeicoes_rascunho[nome_limpo] = {"ordem": ordem_int, "horario": horario_limpo}
+
+    opcoes_antigas = opcoes_rascunho.pop(ref_antiga, None)
+    if opcoes_antigas is not None:
+        opcoes_rascunho[nome_limpo] = _opcoes_ordenadas(opcoes_antigas)
+    elif nome_limpo not in opcoes_rascunho:
+        opcoes_rascunho[nome_limpo] = ["Opção 1"]
+
+    return df_out
+
+
+def _renomear_opcao_refeicao(
+    df_editor: pd.DataFrame,
+    refeicao_nome: str,
+    op_antiga: str,
+    novo_nome_op: str,
+    opcoes_rascunho: dict,
+) -> pd.DataFrame:
+    """Renomeia uma opção dentro de uma refeição no DataFrame e nos rascunhos."""
+    novo_limpo = _limpar_texto(novo_nome_op)
+    df_out = normalizar_dieta_df(df_editor)
+    if not df_out.empty:
+        mask_op = (df_out["refeicao_nome"] == refeicao_nome) & (df_out["opcao_nome"] == op_antiga)
+        df_out.loc[mask_op, "opcao_nome"] = novo_limpo
+        df_out = normalizar_dieta_df(df_out)
+
+    atuais = list(opcoes_rascunho.get(refeicao_nome, []) or [])
+    if op_antiga in atuais:
+        atuais = [novo_limpo if o == op_antiga else o for o in atuais]
+    else:
+        atuais.append(novo_limpo)
+    opcoes_rascunho[refeicao_nome] = _opcoes_ordenadas(atuais)
+    return df_out
+
+
+def _mesclar_delta_ativo_para_previa(
+    df_editor: pd.DataFrame,
+    email_vinculado: str,
+    df_taco: pd.DataFrame,
+) -> pd.DataFrame:
+    """Retorna cópia de df_editor com edições pendentes do data_editor aplicadas para prévia ao vivo."""
+    ctx = st.session_state.get("dieta_editor_tabela_ctx")
+    if not isinstance(ctx, dict) or ctx.get("email") != email_vinculado:
+        return df_editor
+    ref_ctx = _limpar_texto(ctx.get("refeicao", ""))
+    op_ctx = _limpar_texto(ctx.get("opcao", "")) or "Opção 1"
+    if not ref_ctx:
+        return df_editor
+    delta = st.session_state.get(ctx.get("editor_key", ""))
+    if not _delta_tem_alteracoes(delta):
+        return df_editor
+    df_editado = _aplicar_delta_data_editor(ctx.get("tabela_base"), delta)
+    return _mesclar_slice_no_editor(
+        df_editor,
+        ref_ctx,
+        _limpar_texto(ctx.get("horario", "")),
+        int(ctx.get("ordem", 1) or 1),
+        op_ctx,
+        email_vinculado,
+        df_editado,
+        df_taco,
+    )
+
+
+def _flush_delta_pendente(
+    df_editor: pd.DataFrame,
+    email_vinculado: str,
+    df_taco: pd.DataFrame,
+    ignorar_ref: str | None = None,
+    ignorar_op: str | None = None,
+) -> tuple[pd.DataFrame, bool]:
+    """Confirma edições pendentes do st.data_editor em dieta_editor_df antes de trocar contexto/ação."""
+    ctx = st.session_state.get("dieta_editor_tabela_ctx")
+    if not isinstance(ctx, dict) or ctx.get("email") != email_vinculado:
+        return df_editor, False
+
+    ref_ctx = _limpar_texto(ctx.get("refeicao", ""))
+    op_ctx = _limpar_texto(ctx.get("opcao", "")) or "Opção 1"
+    if not ref_ctx:
+        st.session_state.dieta_editor_tabela_ctx = None
+        return df_editor, False
+
+    if ignorar_ref is not None and ref_ctx == ignorar_ref:
+        if ignorar_op is None or op_ctx == ignorar_op:
+            st.session_state.dieta_editor_tabela_ctx = None
+            return df_editor, False
+
+    delta = st.session_state.get(ctx.get("editor_key", ""))
+    if not _delta_tem_alteracoes(delta):
+        return df_editor, False
+
+    df_editado = _aplicar_delta_data_editor(ctx.get("tabela_base"), delta)
+    tem_alimentos = (
+        any(_limpar_texto(a) != "" for a in df_editado["alimento"].tolist())
+        if not df_editado.empty
+        else False
+    )
+    if ctx.get("modo_nova_ref") and not tem_alimentos:
+        st.session_state.dieta_editor_tabela_ctx = None
+        return df_editor, False
+
+    df_atualizado = _mesclar_slice_no_editor(
+        df_editor,
+        ref_ctx,
+        _limpar_texto(ctx.get("horario", "")),
+        int(ctx.get("ordem", 1) or 1),
+        op_ctx,
+        email_vinculado,
+        df_editado,
+        df_taco,
+    )
+    _registrar_refeicao_e_opcao_rascunho(
+        ref_ctx,
+        int(ctx.get("ordem", 1) or 1),
+        _limpar_texto(ctx.get("horario", "")),
+        op_ctx,
+    )
+    st.session_state.dieta_editor_df = df_atualizado
+    st.session_state.dieta_editor_tabela_ctx = None
+    return df_atualizado, True
+
+
+def _carregar_editor_para_aluno(email_norm: str, df_aluno: pd.DataFrame):
+    df_norm = normalizar_dieta_df(df_aluno)
+    refs = _refeicoes_ordenadas(df_norm)
+    refs_rasc = {r["nome"]: {"ordem": r["ordem"], "horario": r["horario"]} for r in refs}
+    ops_rasc = {}
+    for r in refs:
+        df_r = df_norm[df_norm["refeicao_nome"] == r["nome"]]
+        ops_rasc[r["nome"]] = _opcoes_ordenadas(df_r["opcao_nome"].tolist()) or ["Opção 1"]
+
+    st.session_state.dieta_editor_email = email_norm
+    st.session_state.dieta_editor_df = df_norm
+    st.session_state.dieta_editor_refeicoes_rascunho = refs_rasc
+    st.session_state.dieta_editor_opcoes_rascunho = ops_rasc
+    st.session_state.dieta_editor_tabela_ctx = None
+    st.session_state.dieta_editor_versao = int(st.session_state.get("dieta_editor_versao", 0)) + 1
+    st.session_state.dieta_editor_refeicao = refs[0]["nome"] if refs else "+ Nova refeição"
+    st.session_state.dieta_editor_opcao = ops_rasc[refs[0]["nome"]][0] if refs else "Opção 1"
 
 
 def _proxima_opcao_nome(opcoes_existentes: list[str]) -> str:
@@ -265,6 +601,86 @@ def _proxima_opcao_nome(opcoes_existentes: list[str]) -> str:
     return f"Opção {max(1, proximo)}"
 
 
+def _render_seletor_dieta_padrao(
+    email_vinculado: str,
+    df_taco: pd.DataFrame,
+    conn,
+    ler_sem_cache,
+    limpar_cache,
+    contexto_key: str,
+    fechar_extras_ao_carregar: bool = False,
+):
+    """Renderiza seletor de dieta padrão pronta por faixa calórica (1500..3000 kcal, 4 ou 5 refeições)."""
+    c_kcal, c_refs = st.columns([1, 2])
+    with c_kcal:
+        idx_padrao = FAIXAS_CALORICAS_PADRAO.index(2000) if 2000 in FAIXAS_CALORICAS_PADRAO else 0
+        kcal_sel = st.selectbox(
+            "Meta calórica",
+            FAIXAS_CALORICAS_PADRAO,
+            index=idx_padrao,
+            format_func=lambda k: f"{k} kcal",
+            key=f"padrao_kcal_{contexto_key}_{email_vinculado}",
+        )
+    with c_refs:
+        opcoes_refs = sorted(ESTRUTURAS_REFEICOES.keys())
+        num_refs_sel = st.selectbox(
+            "Formato de refeições",
+            opcoes_refs,
+            format_func=lambda n: f"{n} refeições ({' · '.join(ESTRUTURAS_REFEICOES[n])})",
+            key=f"padrao_refs_{contexto_key}_{email_vinculado}",
+        )
+
+    res = resumo_padrao(int(kcal_sel), int(num_refs_sel))
+    st.caption(
+        f"Prévia (Opção 1): **{_formatar_numero_br(res['kcal'], 0)} kcal** · "
+        f"P {_formatar_numero_br(res['prot'], 1)}g ({_formatar_numero_br(res['pct_prot'], 0)}%) · "
+        f"C {_formatar_numero_br(res['carb'], 1)}g ({_formatar_numero_br(res['pct_carb'], 0)}%) · "
+        f"G {_formatar_numero_br(res['gord'], 1)}g ({_formatar_numero_br(res['pct_gord'], 0)}%) · "
+        f"Opção 1 + Opção 2 em cada refeição"
+    )
+
+    c_btn1, c_btn2 = st.columns([1.4, 1])
+    with c_btn1:
+        if st.button(
+            "✏️ Carregar no editor (para personalizar)",
+            key=f"btn_carregar_padrao_ed_{contexto_key}_{email_vinculado}",
+            use_container_width=True,
+        ):
+            df_padrao = gerar_dieta_padrao(
+                int(kcal_sel),
+                int(num_refs_sel),
+                email_aluno=email_vinculado,
+                df_taco=df_taco,
+            )
+            _carregar_editor_para_aluno(email_vinculado, df_padrao)
+            st.session_state[f"editar_dieta_{email_vinculado}"] = True
+            if fechar_extras_ao_carregar:
+                st.session_state[f"extras_dieta_{email_vinculado}"] = False
+            st.session_state.dieta_confirmacao = (
+                f"Padrão {kcal_sel} kcal ({num_refs_sel} refeições) carregado no editor. "
+                "Personalize o que quiser e clique em Salvar dieta."
+            )
+            st.rerun()
+    with c_btn2:
+        if st.button(
+            "📥 Aplicar direto ao aluno",
+            key=f"btn_aplicar_padrao_dir_{contexto_key}_{email_vinculado}",
+            use_container_width=True,
+        ):
+            df_padrao = gerar_dieta_padrao(
+                int(kcal_sel),
+                int(num_refs_sel),
+                email_aluno=email_vinculado,
+                df_taco=df_taco,
+            )
+            _salvar_dieta_aluno_planilha(email_vinculado, df_padrao, df_taco, conn, ler_sem_cache, limpar_cache)
+            _carregar_editor_para_aluno(email_vinculado, df_padrao)
+            st.session_state.dieta_confirmacao = (
+                f"Padrão {kcal_sel} kcal ({num_refs_sel} refeições) aplicado ao plano alimentar!"
+            )
+            st.rerun()
+
+
 def _render_aba_modelos_dieta(
     df_modelos: pd.DataFrame,
     df_aluno_atual: pd.DataFrame,
@@ -274,13 +690,25 @@ def _render_aba_modelos_dieta(
     ler_sem_cache,
     limpar_cache,
 ):
+    st.markdown("**⚡ Padrões prontos por calorias (Tabela TACO)**")
+    _render_seletor_dieta_padrao(
+        email_vinculado,
+        df_taco,
+        conn,
+        ler_sem_cache,
+        limpar_cache,
+        contexto_key="aba_modelos",
+        fechar_extras_ao_carregar=True,
+    )
+    st.divider()
+
     modelos_norm = dataframe_com_colunas(df_modelos, COLUNAS_DIETA_MODELOS)
     modelos_norm["modelo_nome"] = modelos_norm["modelo_nome"].apply(_limpar_texto)
     modelos_norm = modelos_norm[modelos_norm["modelo_nome"] != ""].copy()
 
     col_mod1, col_mod2 = st.columns(2)
     with col_mod1:
-        st.markdown("**Aplicar modelo salvo**")
+        st.markdown("**Modelos salvos pelo Coach**")
         if modelos_norm.empty:
             st.caption("Nenhum modelo de dieta salvo ainda.")
         else:
@@ -294,14 +722,61 @@ def _render_aba_modelos_dieta(
                 f"C {_formatar_numero_br(base_preview['carb'], 1)}g · "
                 f"G {_formatar_numero_br(base_preview['gord'], 1)}g"
             )
+
+            ajustar_kcal_mod = st.checkbox(
+                "Ajustar calorias (opcional)",
+                key=f"chk_ajustar_kcal_mod_{email_vinculado}",
+            )
+            df_mod_preparado = df_mod_sel
+            sufixo_msg = ""
+            if ajustar_kcal_mod:
+                kcal_padrao_mod = (
+                    max(500, int(round(base_preview["kcal"] / 50.0) * 50))
+                    if base_preview["kcal"] > 0
+                    else 2000
+                )
+                kcal_alvo_mod = st.number_input(
+                    "Meta calórica desejada (kcal)",
+                    min_value=500,
+                    max_value=8000,
+                    value=kcal_padrao_mod,
+                    step=50,
+                    key=f"kcal_alvo_mod_{email_vinculado}_{mod_sel}",
+                )
+                df_mod_preparado = escalar_dieta_para_kcal(df_mod_sel, float(kcal_alvo_mod), df_taco=df_taco)
+                scaled_preview = _resumo_plano_base(normalizar_dieta_df(df_mod_preparado))
+                st.caption(
+                    f"Ajustado (~{int(kcal_alvo_mod)} kcal): "
+                    f"{_formatar_numero_br(scaled_preview['kcal'], 0)} kcal · "
+                    f"P {_formatar_numero_br(scaled_preview['prot'], 1)}g · "
+                    f"C {_formatar_numero_br(scaled_preview['carb'], 1)}g · "
+                    f"G {_formatar_numero_br(scaled_preview['gord'], 1)}g"
+                )
+                sufixo_msg = f" (ajustado para ~{int(kcal_alvo_mod)} kcal)"
+
+            if st.button(
+                "✏️ Carregar no editor",
+                key=f"btn_carregar_mod_editor_{email_vinculado}",
+                use_container_width=True,
+            ):
+                novo_plano = dataframe_com_colunas(df_mod_preparado, COLUNAS_DIETA_PLANOS)[COLUNAS_DIETA_PLANOS].copy()
+                novo_plano["email_aluno"] = email_vinculado
+                _carregar_editor_para_aluno(email_vinculado, novo_plano)
+                st.session_state[f"editar_dieta_{email_vinculado}"] = True
+                st.session_state[f"extras_dieta_{email_vinculado}"] = False
+                st.session_state.dieta_confirmacao = (
+                    f"Modelo '{mod_sel}'{sufixo_msg} carregado no editor para personalização."
+                )
+                st.rerun()
+
             c_apl, c_exc = st.columns(2)
             with c_apl:
                 if st.button("📥 Aplicar ao aluno", key=f"btn_aplicar_mod_dieta_{email_vinculado}", use_container_width=True):
-                    novo_plano = dataframe_com_colunas(df_mod_sel, COLUNAS_DIETA_PLANOS)[COLUNAS_DIETA_PLANOS].copy()
+                    novo_plano = dataframe_com_colunas(df_mod_preparado, COLUNAS_DIETA_PLANOS)[COLUNAS_DIETA_PLANOS].copy()
                     novo_plano["email_aluno"] = email_vinculado
                     _salvar_dieta_aluno_planilha(email_vinculado, novo_plano, df_taco, conn, ler_sem_cache, limpar_cache)
                     _carregar_editor_para_aluno(email_vinculado, novo_plano)
-                    st.session_state.dieta_confirmacao = f"Modelo '{mod_sel}' aplicado ao plano alimentar."
+                    st.session_state.dieta_confirmacao = f"Modelo '{mod_sel}'{sufixo_msg} aplicado ao plano alimentar."
                     st.rerun()
             with c_exc:
                 if st.button("🗑️ Excluir modelo", key=f"btn_excluir_mod_dieta_{email_vinculado}", use_container_width=True):
@@ -495,6 +970,131 @@ def _render_aba_tabela_taco(
                 st.rerun()
 
 
+def _render_previa_rascunho_editor(
+    df_editor: pd.DataFrame,
+    df_editor_vivo: pd.DataFrame,
+    refeicoes_rascunho: dict,
+    opcoes_rascunho: dict,
+    email_vinculado: str,
+    df_taco: pd.DataFrame,
+    versao: int,
+):
+    """Renderiza resumo ao vivo do plano sendo montado com atalhos rápidos de edição/exclusão."""
+    refs_previa = _refeicoes_do_rascunho(df_editor_vivo, refeicoes_rascunho)
+    resumo_vivo = _resumo_plano_base(df_editor_vivo)
+    total_itens = len(df_editor_vivo) if df_editor_vivo is not None else 0
+
+    st.markdown("##### 📋 Prévia ao vivo do que você está montando")
+    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
+    c_m1.metric("Calorias (Base)", f"{_formatar_numero_br(resumo_vivo['kcal'], 0)} kcal")
+    c_m2.metric("Proteína", f"{_formatar_numero_br(resumo_vivo['prot'], 1)} g")
+    c_m3.metric("Carboidrato", f"{_formatar_numero_br(resumo_vivo['carb'], 1)} g")
+    c_m4.metric("Gordura", f"{_formatar_numero_br(resumo_vivo['gord'], 1)} g")
+    st.caption(
+        f"{len(refs_previa)} refeição(ões) no rascunho · {total_itens} item(ns) cadastrados "
+        "(ainda não salvo na planilha até clicar em Salvar dieta)."
+    )
+
+    if not refs_previa:
+        st.caption("Crie sua primeira refeição abaixo e adicione alimentos para montar a dieta ao vivo.")
+        return
+
+    ref_atual_sel = _limpar_texto(
+        st.session_state.get(f"dieta_sel_ref_{email_vinculado}_{versao}")
+        or st.session_state.get("dieta_editor_refeicao", "")
+    )
+    op_atual_sel = _limpar_texto(
+        st.session_state.get(f"dieta_sel_op_{email_vinculado}_{ref_atual_sel or '__nova__'}_{versao}")
+        or st.session_state.get("dieta_editor_opcao", "Opção 1")
+    )
+
+    with st.expander(
+        f"🍽️ Refeições do rascunho ({len(refs_previa)}) — clique em ✏️ Editar para ir direto",
+        expanded=True,
+    ):
+        for idx_ref, ref in enumerate(refs_previa):
+            ref_nome = ref["nome"]
+            hora_txt = f" ({ref['horario']})" if ref["horario"] else ""
+            df_ref_v = df_editor_vivo[df_editor_vivo["refeicao_nome"] == ref_nome]
+            opcoes_ref_v = _opcoes_da_refeicao_rascunho(df_ref_v, ref_nome, opcoes_rascunho)
+
+            c_rh1, c_rh2 = st.columns([5, 1])
+            with c_rh1:
+                st.markdown(f"**{ref['ordem']}. {html.escape(ref_nome)}{html.escape(hora_txt)}**")
+            with c_rh2:
+                if st.button(
+                    "🗑️",
+                    key=f"btn_prev_del_ref_{email_vinculado}_{idx_ref}_{versao}",
+                    help=f"Remover refeição {ref_nome}",
+                    use_container_width=True,
+                ):
+                    df_base, _ = _flush_delta_pendente(
+                        df_editor, email_vinculado, df_taco, ignorar_ref=ref_nome
+                    )
+                    df_restante = df_base[df_base["refeicao_nome"] != ref_nome].copy()
+                    refeicoes_rascunho.pop(ref_nome, None)
+                    opcoes_rascunho.pop(ref_nome, None)
+                    st.session_state.dieta_editor_df = normalizar_dieta_df(df_restante)
+                    st.session_state.dieta_editor_tabela_ctx = None
+                    if st.session_state.get("dieta_editor_refeicao") == ref_nome:
+                        restantes = _refeicoes_do_rascunho(st.session_state.dieta_editor_df, refeicoes_rascunho)
+                        if restantes:
+                            prox_ref = restantes[0]["nome"]
+                            df_prox = st.session_state.dieta_editor_df[
+                                st.session_state.dieta_editor_df["refeicao_nome"] == prox_ref
+                            ]
+                            ops_prox = _opcoes_da_refeicao_rascunho(df_prox, prox_ref, opcoes_rascunho)
+                            st.session_state.dieta_editor_refeicao = prox_ref
+                            st.session_state.dieta_editor_opcao = ops_prox[0]
+                        else:
+                            st.session_state.dieta_editor_refeicao = "+ Nova refeição"
+                            st.session_state.dieta_editor_opcao = "Opção 1"
+                    st.session_state.dieta_editor_versao = versao + 1
+                    st.rerun()
+
+            op_efetiva_ref = op_atual_sel if op_atual_sel in opcoes_ref_v else opcoes_ref_v[0]
+            for idx_op, op in enumerate(opcoes_ref_v):
+                df_op_v = df_ref_v[df_ref_v["opcao_nome"] == op]
+                m_op = resumir_macros(df_op_v)
+                em_edicao = (ref_atual_sel == ref_nome) and (op_efetiva_ref == op)
+                marcador = " · **em edição**" if em_edicao else ""
+                if df_op_v.empty:
+                    resumo_itens = "Sem itens ainda"
+                else:
+                    itens_txt = [
+                        f"{_limpar_texto(r['alimento'])} ({_formatar_gramas(r['gramas'])})"
+                        for _, r in df_op_v.head(4).iterrows()
+                    ]
+                    if len(df_op_v) > 4:
+                        itens_txt.append(f"+{len(df_op_v) - 4} item(ns)")
+                    resumo_itens = ", ".join(itens_txt)
+
+                c_op_info, c_op_btn = st.columns([5, 1.3])
+                with c_op_info:
+                    st.markdown(
+                        f"- **{html.escape(op)}**{marcador} — "
+                        f"{_formatar_numero_br(m_op['kcal'], 0)} kcal "
+                        f"(P {_formatar_numero_br(m_op['prot'], 1)}g · "
+                        f"C {_formatar_numero_br(m_op['carb'], 1)}g · "
+                        f"G {_formatar_numero_br(m_op['gord'], 1)}g)  \n"
+                        f"  <span style='font-size:0.85em;color:#aaa;'>{html.escape(resumo_itens)}</span>",
+                        unsafe_allow_html=True,
+                    )
+                with c_op_btn:
+                    if st.button(
+                        "✏️ Editar",
+                        key=f"btn_prev_edit_{email_vinculado}_{idx_ref}_{idx_op}_{versao}",
+                        disabled=em_edicao,
+                        use_container_width=True,
+                    ):
+                        _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+                        st.session_state.dieta_editor_refeicao = ref_nome
+                        st.session_state.dieta_editor_opcao = op
+                        st.session_state.dieta_editor_tabela_ctx = None
+                        st.session_state.dieta_editor_versao = versao + 1
+                        st.rerun()
+
+
 def _render_editor_dieta_coach(
     email_vinculado: str,
     nome_aluno: str,
@@ -505,14 +1105,51 @@ def _render_editor_dieta_coach(
 ):
     df_editor = normalizar_dieta_df(st.session_state.get("dieta_editor_df"))
     versao = int(st.session_state.get("dieta_editor_versao", 0))
+    refeicoes_rascunho = st.session_state.setdefault("dieta_editor_refeicoes_rascunho", {})
+    opcoes_rascunho = st.session_state.setdefault("dieta_editor_opcoes_rascunho", {})
     indice_taco = _indice_alimentos(df_taco)
-    refs_existentes = _refeicoes_ordenadas(df_editor)
+
+    # Atalho para carregar padrão pronto por calorias (expandido por padrão quando o rascunho está vazio)
+    with st.expander(
+        "⚡ Carregar padrão por calorias (1500 a 3000 kcal)",
+        expanded=(df_editor.empty and not refeicoes_rascunho),
+    ):
+        _render_seletor_dieta_padrao(
+            email_vinculado,
+            df_taco,
+            conn,
+            ler_sem_cache,
+            limpar_cache,
+            contexto_key="editor",
+            fechar_extras_ao_carregar=False,
+        )
+
+    # Prévia ao vivo no topo (considera inclusive edições ainda não confirmadas no data_editor)
+    df_editor_vivo = _mesclar_delta_ativo_para_previa(df_editor, email_vinculado, df_taco)
+    _render_previa_rascunho_editor(
+        df_editor,
+        df_editor_vivo,
+        refeicoes_rascunho,
+        opcoes_rascunho,
+        email_vinculado,
+        df_taco,
+        versao,
+    )
+    st.divider()
+
+    refs_existentes = _refeicoes_do_rascunho(df_editor, refeicoes_rascunho)
+    nomes_refs_lower = {r["nome"].lower(): r["nome"] for r in refs_existentes}
 
     # --- 1. SELECIONAR OU CRIAR REFEIÇÃO ---
     st.markdown("##### 1. Refeição")
     opcoes_ref = [r["nome"] for r in refs_existentes] + ["+ Nova refeição"]
     ref_salva = _limpar_texto(st.session_state.get("dieta_editor_refeicao", ""))
-    idx_ref_padrao = opcoes_ref.index(ref_salva) if ref_salva in opcoes_ref else 0
+    if ref_salva in opcoes_ref:
+        idx_ref_padrao = opcoes_ref.index(ref_salva)
+    elif refs_existentes:
+        idx_ref_padrao = 0
+    else:
+        idx_ref_padrao = opcoes_ref.index("+ Nova refeição")
 
     col_ref1, col_ref2 = st.columns([2, 1])
     with col_ref1:
@@ -530,27 +1167,67 @@ def _render_editor_dieta_coach(
             ),
             key=f"dieta_sel_ref_{email_vinculado}_{versao}",
         )
-    if ref_escolhida == "+ Nova refeição":
+
+    modo_nova_ref = (ref_escolhida == "+ Nova refeição")
+    if modo_nova_ref:
         with col_ref2:
-            sugestao_disp = [r for r in REFEICOES_SUGERIDAS if r not in [x["nome"] for x in refs_existentes]] or REFEICOES_SUGERIDAS
-            ref_modelo = st.selectbox("Sugestão", sugestao_disp + ["Outro nome"], key=f"dieta_nova_ref_sug_{email_vinculado}")
-        c_n1, c_n2, c_n3 = st.columns([2, 1, 1])
+            sugestao_disp = [
+                r for r in REFEICOES_SUGERIDAS if r.lower() not in nomes_refs_lower
+            ] or REFEICOES_SUGERIDAS
+            ref_modelo = st.selectbox(
+                "Sugestão",
+                sugestao_disp + ["Outro nome"],
+                key=f"dieta_nova_ref_sug_{email_vinculado}_{versao}",
+            )
+        c_n1, c_n2, c_n3, c_n4 = st.columns([2.2, 1, 0.8, 1.3])
         with c_n1:
             nome_custom = st.text_input(
                 "Nome da nova refeição",
                 value="" if ref_modelo == "Outro nome" else ref_modelo,
                 placeholder="Ex.: Café da Manhã",
-                key=f"dieta_nova_ref_nome_{email_vinculado}",
+                key=f"dieta_nova_ref_nome_{email_vinculado}_{versao}_{ref_modelo}",
             )
         with c_n2:
-            horario_novo = st.text_input("Horário", placeholder="07:30", key=f"dieta_nova_ref_hora_{email_vinculado}")
+            horario_novo = st.text_input(
+                "Horário",
+                placeholder="07:30",
+                key=f"dieta_nova_ref_hora_{email_vinculado}_{versao}",
+            )
         with c_n3:
             prox_ordem = max([r["ordem"] for r in refs_existentes], default=0) + 1
-            ordem_nova = st.number_input("Ordem", min_value=1, value=prox_ordem, step=1, key=f"dieta_nova_ref_ordem_{email_vinculado}")
-        refeicao_ativa = _limpar_texto(nome_custom) or "Café da Manhã"
+            ordem_nova = st.number_input(
+                "Ordem",
+                min_value=1,
+                value=prox_ordem,
+                step=1,
+                key=f"dieta_nova_ref_ordem_{email_vinculado}_{versao}",
+            )
+        with c_n4:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button("✅ Criar refeição", key=f"btn_criar_ref_{email_vinculado}_{versao}", use_container_width=True):
+                nome_limpo = _limpar_texto(nome_custom)
+                if not nome_limpo:
+                    st.warning("Informe um nome para a nova refeição.")
+                elif nome_limpo.lower() in nomes_refs_lower:
+                    st.warning("Já existe uma refeição com esse nome no rascunho. Selecione-a acima ou use outro nome.")
+                else:
+                    _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+                    _registrar_refeicao_e_opcao_rascunho(nome_limpo, int(ordem_nova), _limpar_texto(horario_novo), "Opção 1")
+                    st.session_state.dieta_editor_refeicao = nome_limpo
+                    st.session_state.dieta_editor_opcao = "Opção 1"
+                    st.session_state.dieta_editor_tabela_ctx = None
+                    st.session_state.dieta_editor_versao = versao + 1
+                    st.rerun()
+
+        refeicao_ativa = _limpar_texto(nome_custom)
         horario_ativo = _limpar_texto(horario_novo)
         ordem_ativa = int(ordem_nova)
-        st.session_state.dieta_editor_refeicao = refeicao_ativa
+        st.session_state.dieta_editor_refeicao = "+ Nova refeição"
+        if refeicao_ativa and refeicao_ativa.lower() in nomes_refs_lower:
+            st.warning(
+                f"A refeição '{nomes_refs_lower[refeicao_ativa.lower()]}' já existe no rascunho. "
+                "Selecione-a em 'Refeição em edição' ou informe outro nome."
+            )
     else:
         ref_info = next((r for r in refs_existentes if r["nome"] == ref_escolhida), {"ordem": 1, "horario": ""})
         refeicao_ativa = ref_escolhida
@@ -559,33 +1236,103 @@ def _render_editor_dieta_coach(
         st.session_state.dieta_editor_refeicao = refeicao_ativa
         with col_ref2:
             st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-            if st.button("🗑️ Excluir refeição", key=f"btn_del_ref_{email_vinculado}", use_container_width=True):
-                st.session_state.dieta_editor_df = df_editor[df_editor["refeicao_nome"] != refeicao_ativa].copy()
-                restantes = _refeicoes_ordenadas(st.session_state.dieta_editor_df)
-                st.session_state.dieta_editor_refeicao = restantes[0]["nome"] if restantes else ""
-                st.session_state.dieta_editor_opcao = "Opção 1"
+            if st.button("🗑️ Excluir refeição", key=f"btn_del_ref_{email_vinculado}_{versao}", use_container_width=True):
+                df_base, _ = _flush_delta_pendente(
+                    df_editor, email_vinculado, df_taco, ignorar_ref=refeicao_ativa
+                )
+                st.session_state.dieta_editor_df = normalizar_dieta_df(
+                    df_base[df_base["refeicao_nome"] != refeicao_ativa].copy()
+                )
+                refeicoes_rascunho.pop(refeicao_ativa, None)
+                opcoes_rascunho.pop(refeicao_ativa, None)
+                st.session_state.dieta_editor_tabela_ctx = None
+                restantes = _refeicoes_do_rascunho(st.session_state.dieta_editor_df, refeicoes_rascunho)
+                if restantes:
+                    prox_ref = restantes[0]["nome"]
+                    df_prox = st.session_state.dieta_editor_df[
+                        st.session_state.dieta_editor_df["refeicao_nome"] == prox_ref
+                    ]
+                    ops_prox = _opcoes_da_refeicao_rascunho(df_prox, prox_ref, opcoes_rascunho)
+                    st.session_state.dieta_editor_refeicao = prox_ref
+                    st.session_state.dieta_editor_opcao = ops_prox[0]
+                else:
+                    st.session_state.dieta_editor_refeicao = "+ Nova refeição"
+                    st.session_state.dieta_editor_opcao = "Opção 1"
                 st.session_state.dieta_editor_versao = versao + 1
                 st.rerun()
 
-        with st.expander("⚙️ Ajustar horário / ordem desta refeição", expanded=False):
-            c_aj1, c_aj2, c_aj3 = st.columns([2, 1, 1])
+        with st.expander("⚙️ Editar nome, horário e ordem desta refeição", expanded=False):
+            c_aj0, c_aj1, c_aj2, c_aj3 = st.columns([2, 1.1, 0.8, 1])
+            with c_aj0:
+                novo_nome_ref = st.text_input(
+                    "Nome da refeição",
+                    value=refeicao_ativa,
+                    key=f"aj_nome_{email_vinculado}_{refeicao_ativa}_{versao}",
+                )
             with c_aj1:
-                novo_horario = st.text_input("Horário", value=horario_ativo, placeholder="07:30", key=f"aj_hora_{email_vinculado}_{refeicao_ativa}")
+                novo_horario = st.text_input(
+                    "Horário",
+                    value=horario_ativo,
+                    placeholder="07:30",
+                    key=f"aj_hora_{email_vinculado}_{refeicao_ativa}_{versao}",
+                )
             with c_aj2:
-                nova_ordem = st.number_input("Ordem", min_value=1, value=int(ordem_ativa), step=1, key=f"aj_ord_{email_vinculado}_{refeicao_ativa}")
+                nova_ordem = st.number_input(
+                    "Ordem",
+                    min_value=1,
+                    value=int(ordem_ativa),
+                    step=1,
+                    key=f"aj_ord_{email_vinculado}_{refeicao_ativa}_{versao}",
+                )
             with c_aj3:
                 st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                if st.button("Aplicar", key=f"btn_aj_ref_{email_vinculado}_{refeicao_ativa}", use_container_width=True):
-                    mask_ref = df_editor["refeicao_nome"] == refeicao_ativa
-                    df_editor.loc[mask_ref, "horario"] = _limpar_texto(novo_horario)
-                    df_editor.loc[mask_ref, "refeicao_ordem"] = int(nova_ordem)
-                    st.session_state.dieta_editor_df = normalizar_dieta_df(df_editor)
-                    st.session_state.dieta_editor_versao = versao + 1
-                    st.rerun()
+                if st.button("Aplicar", key=f"btn_aj_ref_{email_vinculado}_{refeicao_ativa}_{versao}", use_container_width=True):
+                    nome_limpo = _limpar_texto(novo_nome_ref)
+                    colisao = (
+                        nome_limpo.lower() in nomes_refs_lower
+                        and nomes_refs_lower[nome_limpo.lower()] != refeicao_ativa
+                    )
+                    if not nome_limpo:
+                        st.warning("O nome da refeição não pode ficar vazio.")
+                    elif colisao:
+                        st.warning("Já existe outra refeição com esse nome no rascunho.")
+                    else:
+                        df_base, _ = _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+                        df_atualizado = _renomear_ou_atualizar_refeicao(
+                            df_base,
+                            refeicao_ativa,
+                            nome_limpo,
+                            _limpar_texto(novo_horario),
+                            int(nova_ordem),
+                            refeicoes_rascunho,
+                            opcoes_rascunho,
+                        )
+                        st.session_state.dieta_editor_df = df_atualizado
+                        st.session_state.dieta_editor_refeicao = nome_limpo
+                        st.session_state.dieta_editor_tabela_ctx = None
+                        st.session_state.dieta_editor_versao = versao + 1
+                        st.rerun()
 
-    # --- 2. SELECIONAR OU CRIAR OPÇÃO DENTRO DA REFEIÇÃO ---
-    df_ref_atual = df_editor[df_editor["refeicao_nome"] == refeicao_ativa].copy()
-    opcoes_desta_ref = _opcoes_ordenadas(df_ref_atual["opcao_nome"].tolist()) or ["Opção 1"]
+    # Se o usuário trocou de refeição pelo selectbox com edições pendentes na tabela anterior, salva no rascunho
+    ctx_anterior = st.session_state.get("dieta_editor_tabela_ctx")
+    if isinstance(ctx_anterior, dict) and ctx_anterior.get("email") == email_vinculado:
+        if _limpar_texto(ctx_anterior.get("refeicao", "")) != refeicao_ativa:
+            if ctx_anterior.get("modo_nova_ref") and modo_nova_ref:
+                st.session_state.dieta_editor_tabela_ctx = None
+            else:
+                df_editor, _ = _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+
+    # --- 2. SELECIONAR, CRIAR OU RENOMEAR OPÇÃO DENTRO DA REFEIÇÃO ---
+    if modo_nova_ref:
+        df_ref_atual = pd.DataFrame(columns=COLUNAS_DIETA_PLANOS)
+        opcoes_desta_ref = (
+            _opcoes_da_refeicao_rascunho(df_ref_atual, refeicao_ativa, opcoes_rascunho)
+            if (refeicao_ativa and refeicao_ativa.lower() not in nomes_refs_lower)
+            else ["Opção 1"]
+        )
+    else:
+        df_ref_atual = df_editor[df_editor["refeicao_nome"] == refeicao_ativa].copy()
+        opcoes_desta_ref = _opcoes_da_refeicao_rascunho(df_ref_atual, refeicao_ativa, opcoes_rascunho)
 
     st.markdown("##### 2. Opção de escolha do aluno")
     opcao_salva = _limpar_texto(st.session_state.get("dieta_editor_opcao", "Opção 1"))
@@ -598,50 +1345,123 @@ def _render_editor_dieta_coach(
             "Opção em edição",
             opcoes_desta_ref,
             index=opcoes_desta_ref.index(opcao_salva),
-            key=f"dieta_sel_op_{email_vinculado}_{refeicao_ativa}_{versao}",
+            key=f"dieta_sel_op_{email_vinculado}_{refeicao_ativa or '__nova__'}_{versao}",
         )
         st.session_state.dieta_editor_opcao = opcao_ativa
+
+    # Se o usuário trocou de opção pelo selectbox com edições pendentes, salva no rascunho
+    ctx_anterior = st.session_state.get("dieta_editor_tabela_ctx")
+    if isinstance(ctx_anterior, dict) and ctx_anterior.get("email") == email_vinculado:
+        if (
+            _limpar_texto(ctx_anterior.get("refeicao", "")) == refeicao_ativa
+            and _limpar_texto(ctx_anterior.get("opcao", "")) != opcao_ativa
+        ):
+            df_editor, flushed_op = _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+            if flushed_op and not modo_nova_ref:
+                df_ref_atual = df_editor[df_editor["refeicao_nome"] == refeicao_ativa].copy()
+
     with c_op2:
         st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        if st.button("➕ Nova opção", key=f"btn_nova_op_{email_vinculado}_{refeicao_ativa}", use_container_width=True):
-            proxima_op = _proxima_opcao_nome(opcoes_desta_ref)
-            st.session_state.dieta_editor_opcao = proxima_op
-            # Se a Opção 1 tiver itens e ainda não existir próxima, deixamos limpa para montar a substituição
-            st.session_state.dieta_editor_versao = versao + 1
-            st.rerun()
+        if st.button("➕ Nova opção", key=f"btn_nova_op_{email_vinculado}_{refeicao_ativa}_{versao}", use_container_width=True):
+            if modo_nova_ref and not refeicao_ativa:
+                st.warning("Informe o nome da nova refeição antes de criar opções.")
+            elif modo_nova_ref and refeicao_ativa.lower() in nomes_refs_lower:
+                st.warning("Já existe uma refeição com esse nome. Selecione-a acima ou escolha outro nome.")
+            else:
+                _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+                proxima_op = _proxima_opcao_nome(opcoes_desta_ref)
+                _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, opcao_ativa)
+                _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, proxima_op)
+                st.session_state.dieta_editor_refeicao = refeicao_ativa
+                st.session_state.dieta_editor_opcao = proxima_op
+                st.session_state.dieta_editor_tabela_ctx = None
+                st.session_state.dieta_editor_versao = versao + 1
+                st.rerun()
     with c_op3:
         st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        pode_excluir_op = (len(opcoes_desta_ref) > 1) and (opcao_ativa in df_ref_atual["opcao_nome"].values)
-        if st.button("🗑️ Remover opção", key=f"btn_del_op_{email_vinculado}_{refeicao_ativa}", disabled=not pode_excluir_op, use_container_width=True):
-            st.session_state.dieta_editor_df = df_editor[
-                ~((df_editor["refeicao_nome"] == refeicao_ativa) & (df_editor["opcao_nome"] == opcao_ativa))
-            ].copy()
-            st.session_state.dieta_editor_opcao = "Opção 1"
+        pode_excluir_op = len(opcoes_desta_ref) > 1
+        if st.button("🗑️ Remover opção", key=f"btn_del_op_{email_vinculado}_{refeicao_ativa}_{versao}", disabled=not pode_excluir_op, use_container_width=True):
+            df_base, _ = _flush_delta_pendente(
+                df_editor, email_vinculado, df_taco, ignorar_ref=refeicao_ativa, ignorar_op=opcao_ativa
+            )
+            st.session_state.dieta_editor_df = normalizar_dieta_df(
+                df_base[
+                    ~((df_base["refeicao_nome"] == refeicao_ativa) & (df_base["opcao_nome"] == opcao_ativa))
+                ].copy()
+            )
+            restantes_ops = [o for o in opcoes_desta_ref if o != opcao_ativa]
+            opcoes_rascunho[refeicao_ativa] = restantes_ops or ["Opção 1"]
+            st.session_state.dieta_editor_opcao = opcoes_rascunho[refeicao_ativa][0]
+            st.session_state.dieta_editor_tabela_ctx = None
             st.session_state.dieta_editor_versao = versao + 1
             st.rerun()
 
-    # Botão extra se estiver editando Opção 2+ vazia e já houver Opção 1
-    df_op1 = df_ref_atual[df_ref_atual["opcao_nome"] == "Opção 1"].copy()
+    with st.expander("✏️ Renomear opção atual", expanded=False):
+        c_rop1, c_rop2 = st.columns([3, 1])
+        with c_rop1:
+            novo_nome_op = st.text_input(
+                "Nome da opção",
+                value=opcao_ativa,
+                placeholder="Ex.: Opção 2 (Prática)",
+                key=f"renomear_op_nome_{email_vinculado}_{refeicao_ativa}_{opcao_ativa}_{versao}",
+            )
+        with c_rop2:
+            st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+            if st.button("Aplicar nome", key=f"btn_renomear_op_{email_vinculado}_{refeicao_ativa}_{opcao_ativa}_{versao}", use_container_width=True):
+                op_limpa = _limpar_texto(novo_nome_op)
+                colisao_op = any(o.lower() == op_limpa.lower() and o != opcao_ativa for o in opcoes_desta_ref)
+                if modo_nova_ref and not refeicao_ativa:
+                    st.warning("Informe o nome da refeição antes de renomear a opção.")
+                elif modo_nova_ref and refeicao_ativa.lower() in nomes_refs_lower:
+                    st.warning("Já existe uma refeição com esse nome. Selecione-a acima ou escolha outro nome.")
+                elif not op_limpa:
+                    st.warning("Informe um nome válido para a opção.")
+                elif colisao_op:
+                    st.warning("Já existe outra opção com esse nome nesta refeição.")
+                else:
+                    df_base, _ = _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+                    _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, opcao_ativa)
+                    st.session_state.dieta_editor_df = _renomear_opcao_refeicao(
+                        df_base, refeicao_ativa, opcao_ativa, op_limpa, opcoes_rascunho
+                    )
+                    st.session_state.dieta_editor_refeicao = refeicao_ativa
+                    st.session_state.dieta_editor_opcao = op_limpa
+                    st.session_state.dieta_editor_tabela_ctx = None
+                    st.session_state.dieta_editor_versao = versao + 1
+                    st.rerun()
+
+    # Botão extra se estiver editando opção secundária vazia e já houver opção base com itens
+    op_base_nome = "Opção 1" if "Opção 1" in opcoes_desta_ref else opcoes_desta_ref[0]
+    df_op1 = df_ref_atual[df_ref_atual["opcao_nome"] == op_base_nome].copy()
     df_op_atual = df_ref_atual[df_ref_atual["opcao_nome"] == opcao_ativa].copy()
-    if opcao_ativa != "Opção 1" and not df_op1.empty and df_op_atual.empty:
-        if st.button("📋 Copiar itens da Opção 1 como base", key=f"btn_duplicar_op1_{email_vinculado}_{refeicao_ativa}_{opcao_ativa}"):
-            copia = df_op1.copy()
+    if opcao_ativa != op_base_nome and not df_op1.empty and df_op_atual.empty:
+        if st.button(
+            f"📋 Copiar itens da {op_base_nome} como base",
+            key=f"btn_duplicar_op1_{email_vinculado}_{refeicao_ativa}_{opcao_ativa}_{versao}",
+        ):
+            df_base, _ = _flush_delta_pendente(df_editor, email_vinculado, df_taco)
+            df_ref_base = df_base[df_base["refeicao_nome"] == refeicao_ativa]
+            copia = df_ref_base[df_ref_base["opcao_nome"] == op_base_nome].copy()
             copia["opcao_nome"] = opcao_ativa
-            st.session_state.dieta_editor_df = normalizar_dieta_df(pd.concat([df_editor, copia], ignore_index=True))
+            _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, opcao_ativa)
+            st.session_state.dieta_editor_df = normalizar_dieta_df(pd.concat([df_base, copia], ignore_index=True))
+            st.session_state.dieta_editor_tabela_ctx = None
             st.session_state.dieta_editor_versao = versao + 1
             st.rerun()
 
     # --- 3. TABELA EDITÁVEL DA OPÇÃO ATUAL ---
-    tabela_base = dataframe_com_colunas(df_op_atual, COLUNAS_REFEICAO_EDITOR)[COLUNAS_REFEICAO_EDITOR].copy()
+    tabela_base = _preparar_tabela_editor_opcao(df_op_atual)
+    opcoes_alimento_tabela = _opcoes_alimentos_editor(df_taco, tabela_base)
+    editor_key = f"data_editor_dieta_{email_vinculado}_{refeicao_ativa or '__nova__'}_{opcao_ativa}_{versao}"
     edited_slice = st.data_editor(
         tabela_base,
-        key=f"data_editor_dieta_{email_vinculado}_{refeicao_ativa}_{opcao_ativa}_{versao}",
+        key=editor_key,
         num_rows="dynamic",
         use_container_width=True,
         hide_index=True,
         column_config={
-            "alimento": st.column_config.TextColumn("Alimento", width="medium"),
-            "gramas": st.column_config.NumberColumn("Qtd (g)", min_value=1.0, step=5.0, format="%.0f"),
+            "alimento": st.column_config.SelectboxColumn("Alimento", options=opcoes_alimento_tabela, width="medium"),
+            "gramas": st.column_config.NumberColumn("Qtd (g)", min_value=1.0, step=5.0, format="%.0f", default=100.0),
             "grupo": st.column_config.TextColumn("Grupo", disabled=True),
             "kcal": st.column_config.NumberColumn("Kcal", disabled=True, format="%.0f"),
             "prot": st.column_config.NumberColumn("Prot (g)", disabled=True, format="%.1f"),
@@ -651,35 +1471,81 @@ def _render_editor_dieta_coach(
         },
     )
 
+    # Salva contexto do data_editor ativo para preservar edições em qualquer troca/botão
+    nome_alvo_valido = (not modo_nova_ref) or (bool(refeicao_ativa) and refeicao_ativa.lower() not in nomes_refs_lower)
+    if nome_alvo_valido:
+        st.session_state.dieta_editor_tabela_ctx = {
+            "editor_key": editor_key,
+            "email": email_vinculado,
+            "refeicao": refeicao_ativa,
+            "opcao": opcao_ativa,
+            "horario": horario_ativo,
+            "ordem": ordem_ativa,
+            "modo_nova_ref": bool(modo_nova_ref),
+            "tabela_base": tabela_base.copy(),
+        }
+    else:
+        st.session_state.dieta_editor_tabela_ctx = None
+
     df_slice_recalc = recalcular_macros_df(
         dataframe_com_colunas(edited_slice, COLUNAS_DIETA_PLANOS).assign(
             email_aluno=email_vinculado,
             refeicao_ordem=ordem_ativa,
-            refeicao_nome=refeicao_ativa,
+            refeicao_nome=refeicao_ativa or "Nova refeição",
             horario=horario_ativo,
             opcao_nome=opcao_ativa,
         ),
         df_taco,
     )
     totais_op_atual = resumir_macros(df_slice_recalc)
-    if opcao_ativa != "Opção 1" and not df_op1.empty:
-        totais_op1 = resumir_macros(df_op1)
+    c_tot_txt, c_tot_btn = st.columns([2.6, 1.4])
+    with c_tot_txt:
+        if opcao_ativa != op_base_nome and not df_op1.empty:
+            totais_op1 = resumir_macros(df_op1)
+            st.caption(
+                f"**{opcao_ativa}:** {_formatar_numero_br(totais_op_atual['kcal'], 0)} kcal · "
+                f"P {_formatar_numero_br(totais_op_atual['prot'], 1)}g · "
+                f"C {_formatar_numero_br(totais_op_atual['carb'], 1)}g · "
+                f"G {_formatar_numero_br(totais_op_atual['gord'], 1)}g  |  "
+                f"**Referência ({op_base_nome}):** {_formatar_numero_br(totais_op1['kcal'], 0)} kcal · "
+                f"P {_formatar_numero_br(totais_op1['prot'], 1)}g · "
+                f"C {_formatar_numero_br(totais_op1['carb'], 1)}g · "
+                f"G {_formatar_numero_br(totais_op1['gord'], 1)}g"
+            )
+        else:
+            st.caption(
+                f"**Total da {opcao_ativa}:** {_formatar_numero_br(totais_op_atual['kcal'], 0)} kcal · "
+                f"P {_formatar_numero_br(totais_op_atual['prot'], 1)}g · "
+                f"C {_formatar_numero_br(totais_op_atual['carb'], 1)}g · "
+                f"G {_formatar_numero_br(totais_op_atual['gord'], 1)}g"
+            )
+    with c_tot_btn:
+        if st.button(
+            "🔄 Aplicar edições da tabela",
+            key=f"btn_aplicar_tabela_{email_vinculado}_{refeicao_ativa or '__nova__'}_{opcao_ativa}_{versao}",
+            use_container_width=True,
+        ):
+            if modo_nova_ref and not refeicao_ativa:
+                st.warning("Informe o nome da nova refeição antes de aplicar os itens.")
+            elif modo_nova_ref and refeicao_ativa.lower() in nomes_refs_lower:
+                st.warning("Já existe uma refeição com esse nome. Selecione-a acima ou escolha outro nome.")
+            else:
+                df_atualizado = _mesclar_slice_no_editor(
+                    df_editor, refeicao_ativa, horario_ativo, ordem_ativa, opcao_ativa,
+                    email_vinculado, edited_slice, df_taco,
+                )
+                _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, opcao_ativa)
+                st.session_state.dieta_editor_df = df_atualizado
+                st.session_state.dieta_editor_refeicao = refeicao_ativa
+                st.session_state.dieta_editor_opcao = opcao_ativa
+                st.session_state.dieta_editor_tabela_ctx = None
+                st.session_state.dieta_editor_versao = versao + 1
+                st.rerun()
+
+    if _delta_tem_alteracoes(st.session_state.get(editor_key)):
         st.caption(
-            f"**{opcao_ativa}:** {_formatar_numero_br(totais_op_atual['kcal'], 0)} kcal · "
-            f"P {_formatar_numero_br(totais_op_atual['prot'], 1)}g · "
-            f"C {_formatar_numero_br(totais_op_atual['carb'], 1)}g · "
-            f"G {_formatar_numero_br(totais_op_atual['gord'], 1)}g  |  "
-            f"**Referência (Opção 1):** {_formatar_numero_br(totais_op1['kcal'], 0)} kcal · "
-            f"P {_formatar_numero_br(totais_op1['prot'], 1)}g · "
-            f"C {_formatar_numero_br(totais_op1['carb'], 1)}g · "
-            f"G {_formatar_numero_br(totais_op1['gord'], 1)}g"
-        )
-    else:
-        st.caption(
-            f"**Total da {opcao_ativa}:** {_formatar_numero_br(totais_op_atual['kcal'], 0)} kcal · "
-            f"P {_formatar_numero_br(totais_op_atual['prot'], 1)}g · "
-            f"C {_formatar_numero_br(totais_op_atual['carb'], 1)}g · "
-            f"G {_formatar_numero_br(totais_op_atual['gord'], 1)}g"
+            "Edições na tabela detectadas — clique em **🔄 Aplicar edições da tabela** para atualizar os macros nas colunas "
+            "(ao adicionar alimento, trocar de refeição/opção ou salvar, as edições também são aplicadas automaticamente)."
         )
 
     # --- 4. ADICIONAR ALIMENTO + CALCULADORA DE SUBSTITUIÇÃO TACO ---
@@ -709,17 +1575,17 @@ def _render_editor_dieta_coach(
     if chave_gramas not in st.session_state:
         st.session_state[chave_gramas] = 100.0
 
-    # Calculadora de equivalência TACO para substituir alimentos de Opção 1
+    # Calculadora de equivalência TACO para substituir alimentos da opção base
     if not df_op1.empty and info_al_sel:
-        with st.expander("⚖️ Calcular gramas equivalentes à Opção 1 pela TACO", expanded=(opcao_ativa != "Opção 1")):
+        with st.expander(f"⚖️ Calcular gramas equivalentes à {op_base_nome} pela TACO", expanded=(opcao_ativa != op_base_nome)):
             itens_op1 = df_op1["alimento"].tolist()
             c_eq1, c_eq2, c_eq3 = st.columns([2, 1.3, 1.2])
             with c_eq1:
                 idx_ref_eq = st.selectbox(
-                    "Substituindo qual item da Opção 1?",
+                    f"Substituindo qual item da {op_base_nome}?",
                     list(range(len(itens_op1))),
                     format_func=lambda i: f"{itens_op1[i]} ({_formatar_gramas(df_op1.iloc[i]['gramas'])})",
-                    key=f"dieta_eq_item_{email_vinculado}_{refeicao_ativa}",
+                    key=f"dieta_eq_item_{email_vinculado}_{refeicao_ativa}_{versao}",
                 )
             with c_eq2:
                 criterio_eq = st.selectbox(
@@ -736,13 +1602,12 @@ def _render_editor_dieta_coach(
                 )
             with c_eq3:
                 st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-                if st.button("⚖️ Calcular", key=f"btn_calc_eq_{email_vinculado}_{refeicao_ativa}", use_container_width=True):
+                if st.button("⚖️ Calcular", key=f"btn_calc_eq_{email_vinculado}_{refeicao_ativa}_{versao}", use_container_width=True):
                     row_orig_op1 = df_op1.iloc[int(idx_ref_eq)]
                     nome_orig_op1 = _limpar_texto(row_orig_op1.get("alimento", "")).lower()
                     gramas_orig_op1 = float(row_orig_op1.get("gramas", 100.0) or 100.0)
                     info_orig = indice_taco.get(nome_orig_op1)
                     if info_orig is None:
-                        # Caso seja alimento antigo sem entrada TACO, cria referência sintética equivalente a 100g
                         fator_100 = 100.0 / gramas_orig_op1 if gramas_orig_op1 > 0 else 1.0
                         info_orig = {
                             "grupo": row_orig_op1.get("grupo", ""),
@@ -764,31 +1629,40 @@ def _render_editor_dieta_coach(
         obs_add = st.text_input("Observação (opcional)", placeholder="Ex.: pesar cozido / sem óleo", key=f"dieta_add_obs_{email_vinculado}")
     with c_q3:
         st.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
-        if st.button(f"➕ Incluir na {opcao_ativa}", key=f"btn_add_alimento_{email_vinculado}", use_container_width=True):
-            df_atualizado = _mesclar_slice_no_editor(
-                df_editor, refeicao_ativa, horario_ativo, ordem_ativa, opcao_ativa,
-                email_vinculado, edited_slice, df_taco,
-            )
-            macros_item = calcular_macros_alimento(info_al_sel, gramas_add) if info_al_sel else {"kcal": 0.0, "prot": 0.0, "carb": 0.0, "gord": 0.0}
-            nova_linha = pd.DataFrame([{
-                "email_aluno": email_vinculado,
-                "refeicao_ordem": int(ordem_ativa),
-                "refeicao_nome": refeicao_ativa,
-                "horario": horario_ativo,
-                "opcao_nome": opcao_ativa,
-                "alimento": alimento_sel,
-                "gramas": round(float(gramas_add), 1),
-                "grupo": _limpar_texto(info_al_sel.get("grupo", "")),
-                "kcal": macros_item["kcal"],
-                "prot": macros_item["prot"],
-                "carb": macros_item["carb"],
-                "gord": macros_item["gord"],
-                "observacoes": _limpar_texto(obs_add),
-                "atualizado_em": agora_brasilia().strftime("%d/%m/%Y %H:%M"),
-            }])
-            st.session_state.dieta_editor_df = normalizar_dieta_df(pd.concat([df_atualizado, nova_linha], ignore_index=True))
-            st.session_state.dieta_editor_versao = versao + 1
-            st.rerun()
+        if st.button(f"➕ Incluir na {opcao_ativa}", key=f"btn_add_alimento_{email_vinculado}_{versao}", use_container_width=True):
+            if modo_nova_ref and not refeicao_ativa:
+                st.warning("Informe o nome da nova refeição antes de incluir alimentos.")
+            elif modo_nova_ref and refeicao_ativa.lower() in nomes_refs_lower:
+                st.warning("Já existe uma refeição com esse nome. Selecione-a acima ou escolha outro nome.")
+            else:
+                df_atualizado = _mesclar_slice_no_editor(
+                    df_editor, refeicao_ativa, horario_ativo, ordem_ativa, opcao_ativa,
+                    email_vinculado, edited_slice, df_taco,
+                )
+                macros_item = calcular_macros_alimento(info_al_sel, gramas_add) if info_al_sel else {"kcal": 0.0, "prot": 0.0, "carb": 0.0, "gord": 0.0}
+                nova_linha = pd.DataFrame([{
+                    "email_aluno": email_vinculado,
+                    "refeicao_ordem": int(ordem_ativa),
+                    "refeicao_nome": refeicao_ativa,
+                    "horario": horario_ativo,
+                    "opcao_nome": opcao_ativa,
+                    "alimento": alimento_sel,
+                    "gramas": round(float(gramas_add), 1),
+                    "grupo": _limpar_texto(info_al_sel.get("grupo", "")),
+                    "kcal": macros_item["kcal"],
+                    "prot": macros_item["prot"],
+                    "carb": macros_item["carb"],
+                    "gord": macros_item["gord"],
+                    "observacoes": _limpar_texto(obs_add),
+                    "atualizado_em": agora_brasilia().strftime("%d/%m/%Y %H:%M"),
+                }])
+                _registrar_refeicao_e_opcao_rascunho(refeicao_ativa, ordem_ativa, horario_ativo, opcao_ativa)
+                st.session_state.dieta_editor_df = normalizar_dieta_df(pd.concat([df_atualizado, nova_linha], ignore_index=True))
+                st.session_state.dieta_editor_refeicao = refeicao_ativa
+                st.session_state.dieta_editor_opcao = opcao_ativa
+                st.session_state.dieta_editor_tabela_ctx = None
+                st.session_state.dieta_editor_versao = versao + 1
+                st.rerun()
 
     if info_al_sel:
         prev = calcular_macros_alimento(info_al_sel, gramas_add)
@@ -805,20 +1679,23 @@ def _render_editor_dieta_coach(
     with c_save:
         st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
         if st.button("💾 SALVAR DIETA DO ALUNO", key=f"btn_salvar_dieta_{email_vinculado}", use_container_width=True):
-            df_final = _mesclar_slice_no_editor(
-                df_editor, refeicao_ativa, horario_ativo, ordem_ativa, opcao_ativa,
-                email_vinculado, edited_slice, df_taco,
-            )
+            if refeicao_ativa and not (modo_nova_ref and refeicao_ativa.lower() in nomes_refs_lower):
+                df_final = _mesclar_slice_no_editor(
+                    df_editor, refeicao_ativa, horario_ativo, ordem_ativa, opcao_ativa,
+                    email_vinculado, edited_slice, df_taco,
+                )
+            else:
+                df_final = df_editor
             _salvar_dieta_aluno_planilha(email_vinculado, df_final, df_taco, conn, ler_sem_cache, limpar_cache)
             st.session_state[f"editar_dieta_{email_vinculado}"] = False
-            st.session_state.dieta_editor_email = ""
+            _limpar_estado_editor_dieta()
             st.session_state.dieta_confirmacao = f"Dieta de {nome_aluno} salva com sucesso!"
             st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
     with c_close:
         if st.button("Fechar editor", key=f"btn_fechar_editor_dieta_{email_vinculado}", use_container_width=True):
             st.session_state[f"editar_dieta_{email_vinculado}"] = False
-            st.session_state.dieta_editor_email = ""
+            _limpar_estado_editor_dieta()
             st.rerun()
 
 
@@ -891,6 +1768,8 @@ def render_secao_dieta_coach(
             ):
                 if not aberto_ed:
                     _carregar_editor_para_aluno(email_vinculado, df_aluno)
+                else:
+                    _limpar_estado_editor_dieta()
                 st.session_state[chave_editar] = not aberto_ed
                 st.rerun()
         with col_b2:
