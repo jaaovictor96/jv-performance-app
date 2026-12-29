@@ -59,6 +59,19 @@ from dieta import (
     render_aba_dieta_aluno,
     render_secao_dieta_coach,
 )
+from planejamento import (
+    ABA_PLANEJAMENTO_TREINOS,
+    COLUNAS_PLANEJAMENTO,
+    avaliar_status_ciclo,
+    chave_ordenacao_ciclo,
+    contar_sessoes_no_ciclo,
+    montar_notificacoes_coach,
+    obter_plano_aluno,
+    render_cartao_planejamento_coach,
+    render_central_avisos_coach,
+    render_resumo_ciclo_aluno,
+    status_ciclos_todos_alunos,
+)
 
 # --- 1. CONFIGURAÇÃO ---
 st.set_page_config(page_title="JV PERFORMANCE", page_icon="💪", layout="centered")
@@ -1081,6 +1094,9 @@ else:
     # ---- PAINEL DO COACH ----
     ativar_dashboard = st.session_state.email == EMAIL_COACH
     nome_aluno_sidebar = 'Nenhum aluno selecionado'
+    df_planos_treino = pd.DataFrame(columns=COLUNAS_PLANEJAMENTO)
+    ciclos_por_email_coach = {}
+    df_checkins_coach_cache = None
     if st.session_state.email == EMAIL_COACH:
         st.sidebar.divider()
         st.sidebar.subheader("🛠 PAINEL DO COACH")
@@ -1091,36 +1107,103 @@ else:
             key="coach_apenas_ativos",
             help="Desmarque para exibir também ex-alunos/inativos na lista e nas tabelas."
         )
+        ordenar_por_sidebar = st.sidebar.selectbox(
+            "Ordenar por",
+            ["Vencimento de treinos", "Nome (A-Z)"],
+            key="coach_ordenar_por_sidebar",
+        )
+        filtrar_carteira_sidebar = st.sidebar.selectbox(
+            "Filtrar carteira",
+            ["Todos", "Treino a vencer / vencido", "Check-in pendente"],
+            key="coach_filtrar_carteira_sidebar",
+        )
         try:
             df_alunos_sidebar = ler_sem_cache("usuarios")
+            df_planos_treino = ler_aba_opcional(
+                ABA_PLANEJAMENTO_TREINOS,
+                COLUNAS_PLANEJAMENTO,
+                ler_sem_cache,
+            )
+            try:
+                df_registros_sidebar = ler_sem_cache("registros")
+            except Exception:
+                df_registros_sidebar = pd.DataFrame()
+
             if not df_alunos_sidebar.empty and {'email', 'nome'}.issubset(df_alunos_sidebar.columns):
                 df_alunos_sidebar['email'] = df_alunos_sidebar['email'].astype(str).str.strip().str.lower()
                 df_alunos_sidebar = df_alunos_sidebar[
                     df_alunos_sidebar['email'] != EMAIL_COACH.lower()
-                ].copy().sort_values('nome', key=lambda s: s.astype(str).str.lower())
+                ].copy()
                 if apenas_ativos_coach:
                     df_alunos_sidebar = df_alunos_sidebar[
                         df_alunos_sidebar.apply(lambda a: acesso_aluno_ativo(a.get('acesso_ativo', True)), axis=1)
                     ].copy()
+
                 df_alunos_sidebar['_nome_base'] = df_alunos_sidebar['nome'].fillna('').astype(str).str.strip()
-                df_alunos_sidebar['_rotulo_sidebar'] = df_alunos_sidebar.apply(
-                    lambda aluno: (
-                        f"🔴 {aluno['_nome_base']} · INATIVO"
-                        if not acesso_aluno_ativo(aluno.get('acesso_ativo', True))
-                        else aluno['_nome_base']
-                    ),
-                    axis=1
+                ciclos_por_email_coach = status_ciclos_todos_alunos(
+                    df_alunos_sidebar,
+                    df_planos_treino,
+                    df_registros_sidebar,
                 )
-                mapa_alunos_sidebar = dict(
-                    zip(df_alunos_sidebar['_rotulo_sidebar'], df_alunos_sidebar['_nome_base'])
-                )
-                opcoes_sidebar = ['Nenhum aluno selecionado'] + list(mapa_alunos_sidebar.keys())
-                aluno_rotulo_sidebar = st.sidebar.selectbox(
-                    "Aluno para movimentar",
-                    opcoes_sidebar,
-                    key="coach_aluno_sidebar_select"
-                )
-                nome_aluno_sidebar = mapa_alunos_sidebar.get(aluno_rotulo_sidebar, 'Nenhum aluno selecionado')
+
+                df_lista_sidebar = df_alunos_sidebar.copy()
+                if filtrar_carteira_sidebar == "Treino a vencer / vencido":
+                    df_lista_sidebar = df_lista_sidebar[
+                        df_lista_sidebar['email'].apply(
+                            lambda em: bool((ciclos_por_email_coach.get(em) or {}).get('alertar_coach', False))
+                        )
+                    ].copy()
+                elif filtrar_carteira_sidebar == "Check-in pendente":
+                    df_checkins_coach_cache = carregar_checkins_seguro()
+                    df_lista_sidebar = df_lista_sidebar[
+                        df_lista_sidebar['email'].apply(
+                            lambda em: bool(status_checkin_semanal(em, df_checkins_coach_cache).get('pendente_aviso', False))
+                        )
+                    ].copy()
+
+                linhas_sidebar = [row for _, row in df_lista_sidebar.iterrows()]
+                if ordenar_por_sidebar == "Vencimento de treinos":
+                    linhas_sidebar.sort(
+                        key=lambda r: chave_ordenacao_ciclo(
+                            ciclos_por_email_coach.get(r['email']),
+                            r['_nome_base'],
+                        )
+                    )
+                else:
+                    linhas_sidebar.sort(key=lambda r: r['_nome_base'].lower())
+
+                rotulos_sidebar_por_nome = {'Nenhum aluno selecionado': 'Nenhum aluno selecionado'}
+                opcoes_sidebar = ['Nenhum aluno selecionado']
+                for aluno_sb in linhas_sidebar:
+                    nome_base_sb = aluno_sb['_nome_base']
+                    if not nome_base_sb or nome_base_sb in rotulos_sidebar_por_nome:
+                        continue
+                    if not acesso_aluno_ativo(aluno_sb.get('acesso_ativo', True)):
+                        rotulo_sb = f"🔴 {nome_base_sb} · INATIVO"
+                    else:
+                        info_c_sb = ciclos_por_email_coach.get(aluno_sb['email']) or {}
+                        badge_sb = info_c_sb.get('badge_curto', '⚪')
+                        resumo_sb = info_c_sb.get('resumo_sidebar', 'Sem ciclo')
+                        rotulo_sb = f"{badge_sb} {nome_base_sb} · {resumo_sb}"
+                    rotulos_sidebar_por_nome[nome_base_sb] = rotulo_sb
+                    opcoes_sidebar.append(nome_base_sb)
+
+                if st.session_state.get("coach_aluno_sidebar_select") not in opcoes_sidebar:
+                    st.session_state["coach_aluno_sidebar_select"] = 'Nenhum aluno selecionado'
+
+                if df_alunos_sidebar.empty:
+                    st.sidebar.info("Nenhum aluno cadastrado.")
+                else:
+                    if len(opcoes_sidebar) == 1 and filtrar_carteira_sidebar != "Todos":
+                        st.sidebar.caption("Nenhum aluno encontrado neste filtro.")
+                    nome_aluno_sidebar = st.sidebar.selectbox(
+                        "Aluno para movimentar",
+                        opcoes_sidebar,
+                        format_func=lambda opt: rotulos_sidebar_por_nome.get(opt, opt),
+                        key="coach_aluno_sidebar_select"
+                    )
+                    if nome_aluno_sidebar not in opcoes_sidebar:
+                        nome_aluno_sidebar = 'Nenhum aluno selecionado'
             else:
                 st.sidebar.info("Nenhum aluno cadastrado.")
         except Exception:
@@ -1229,7 +1312,22 @@ else:
                         df_alunos_overview.apply(lambda a: acesso_aluno_ativo(a.get('acesso_ativo', True)), axis=1)
                     ].copy()
                 hoje = agora_brasilia().date()
-                df_checkins_resumo = carregar_checkins_seguro()
+                df_checkins_resumo = (
+                    df_checkins_coach_cache
+                    if df_checkins_coach_cache is not None
+                    else carregar_checkins_seguro()
+                )
+                df_pag_resumo = carregar_pagamentos_seguro()
+                ciclos_overview = (
+                    ciclos_por_email_coach
+                    if ciclos_por_email_coach
+                    else status_ciclos_todos_alunos(
+                        df_alunos_overview,
+                        df_planos_treino,
+                        df_coach,
+                        referencia=hoje,
+                    )
+                )
                 registros_validos = pd.DataFrame()
                 if not df_coach.empty and 'email_aluno' in df_coach.columns and 'data' in df_coach.columns:
                     registros_validos = df_coach.copy()
@@ -1239,6 +1337,9 @@ else:
                     registros_validos['data_dia'] = registros_validos['data_dt'].dt.date
 
                 linhas_controle = []
+                checkins_por_email = {}
+                alertas_checkin_por_email = {}
+                pagamentos_por_email = {}
                 for _, aluno in df_alunos_overview.iterrows():
                     email_aluno = str(aluno.get('email', '')).strip().lower()
                     nome_aluno = str(aluno.get('nome', email_aluno)).strip() or email_aluno
@@ -1279,10 +1380,19 @@ else:
                         ordem_situacao = 3
                     info_ci = status_checkin_semanal(email_aluno, df_checkins_resumo, hoje)
                     info_alerta = alerta_checkin_aluno(email_aluno, df_checkins_resumo)
+                    try:
+                        info_pag_ov = status_pagamento_aluno(aluno, df_pag_resumo)
+                    except Exception:
+                        info_pag_ov = {}
+                    info_ciclo_ov = ciclos_overview.get(email_aluno) or {}
+                    checkins_por_email[email_aluno] = info_ci
+                    alertas_checkin_por_email[email_aluno] = info_alerta
+                    pagamentos_por_email[email_aluno] = info_pag_ov
                     linhas_controle.append({
                         'Aluno': nome_aluno,
                         'Último treino': ultima_data.strftime('%d/%m/%Y') if ultima_data else '-',
                         'Situação': situacao,
+                        'Ciclo / Vencimento': info_ciclo_ov.get('resumo_tabela', '⚪ Sem ciclo'),
                         'Meta semanal': frequencia_semana,
                         'Check-in': info_ci['rotulo_coach'],
                         'Atenção': info_alerta['rotulo'],
@@ -1291,6 +1401,16 @@ else:
                         '_dias_ordem': dias_sem if dias_sem is not None else 9999,
                         '_ordem': ordem_situacao
                     })
+
+                if not df_alunos_overview.empty:
+                    notificacoes_coach = montar_notificacoes_coach(
+                        df_alunos_overview,
+                        ciclos_overview,
+                        checkins_por_email,
+                        pagamentos_por_email,
+                        alertas_checkin_por_email=alertas_checkin_por_email,
+                    )
+                    render_central_avisos_coach(notificacoes_coach)
 
                 df_controle = pd.DataFrame(linhas_controle)
                 st.markdown('### 📌 Frequência')
@@ -1318,7 +1438,6 @@ else:
 
                 st.markdown('### 💳 Pagamentos')
                 try:
-                    df_pag_resumo = carregar_pagamentos_seguro()
                     linhas_pag_resumo = []
                     total_previsto = 0.0
                     total_recebido = 0.0
@@ -1326,7 +1445,8 @@ else:
                     alertas_pag_coach = []
 
                     for _, aluno_pag in df_alunos_overview.iterrows():
-                        info_pag = status_pagamento_aluno(aluno_pag, df_pag_resumo)
+                        email_pag_row = str(aluno_pag.get('email', '')).strip().lower()
+                        info_pag = pagamentos_por_email.get(email_pag_row) or status_pagamento_aluno(aluno_pag, df_pag_resumo)
                         nome_pag = str(aluno_pag.get('nome', info_pag['email'])).strip() or info_pag['email']
                         vencimento_pag = info_pag['vencimento']
                         dias_pag = info_pag['dias']
@@ -1399,7 +1519,7 @@ else:
 
             df_alunos_select = df_alunos_coach.sort_values('nome', key=lambda s: s.astype(str).str.lower()).copy()
             aluno_selecionado = df_alunos_select[
-                df_alunos_select['nome'].astype(str) == str(nome_aluno_sidebar)
+                df_alunos_select['nome'].fillna('').astype(str).str.strip() == str(nome_aluno_sidebar).strip()
             ]
             if aluno_selecionado.empty:
                 st.warning('O aluno selecionado não foi encontrado. Escolha novamente na barra lateral.')
@@ -1451,12 +1571,33 @@ else:
             except Exception:
                 badge_pag = ""
 
+            info_ciclo_cab = ciclos_por_email_coach.get(email_vinculado)
+            if info_ciclo_cab is None:
+                plano_sel_cab = obter_plano_aluno(df_planos_treino, email_vinculado)
+                sessoes_sel_cab = (
+                    contar_sessoes_no_ciclo(df_aluno, email_vinculado, plano_sel_cab.get('data_inicio'))
+                    if plano_sel_cab else 0
+                )
+                info_ciclo_cab = avaliar_status_ciclo(plano_sel_cab, sessoes_sel_cab)
+
+            if info_ciclo_cab.get('tem_plano'):
+                prog_cab = info_ciclo_cab.get('progresso_txt', '')
+                prog_sufixo = f" ({prog_cab})" if prog_cab and not prog_cab.endswith('/0') else ""
+                badge_ciclo = f" · {info_ciclo_cab['rotulo']}{prog_sufixo}"
+            else:
+                badge_ciclo = ""
+
             badge_ultimo = (
                 f" · Último treino: {df_aluno['data_dia'].max().strftime('%d/%m/%Y')}"
                 if not df_aluno.empty and 'data_dia' in df_aluno.columns
                 else ""
             )
-            subtitulo_status = f"{badge_acesso}" + (f" · {badge_pag}" if badge_pag else "") + badge_ultimo
+            subtitulo_status = (
+                f"{badge_acesso}"
+                + (f" · {badge_pag}" if badge_pag else "")
+                + badge_ciclo
+                + badge_ultimo
+            )
 
             col_cab_info, col_cab_wpp = st.columns([3, 1.2])
             with col_cab_info:
@@ -1707,6 +1848,20 @@ else:
             # ABA COACH 2: PROTOCOLO DE TREINO
             # ==========================================================
             elif aba_coach_atual == "treino":
+                try:
+                    freq_sugerida_aluno = int(float(linha_cad.get('treinos_semanais', 0) or 0))
+                except Exception:
+                    freq_sugerida_aluno = 0
+                render_cartao_planejamento_coach(
+                    email_vinculado=email_vinculado,
+                    nome_sel=nome_sel,
+                    df_planos=df_planos_treino,
+                    df_registros=df_aluno,
+                    conn=conn,
+                    ler_sem_cache=ler_sem_cache,
+                    limpar_cache=ler_planilha.clear,
+                    freq_sugerida=freq_sugerida_aluno,
+                )
                 st.markdown("### 📋 Protocolo de Treino")
                 exibir_confirmacoes_montador()
                 try:
@@ -2340,23 +2495,39 @@ else:
             st.session_state.aba_ativa = 'treino'
 
         if info_checkin_aluno['pendente_aviso'] and st.session_state.aba_ativa != 'checkin':
-            texto_lembrete = (
-                "Hoje é sexta-feira! Atualize seu check-in semanal e conte como foi sua semana de treinos."
-                if info_checkin_aluno['eh_sexta']
-                else "Seu check-in desta semana ainda está pendente. Leva cerca de 30 segundos para responder."
-            )
+            dia_semana_atual = agora_brasilia().date().weekday()
+            if info_checkin_aluno['eh_sexta']:
+                titulo_lembrete = "📅 Sexta-feira · Dia de Check-in Semanal"
+                texto_lembrete = (
+                    "Chegou a sexta! Reserve 30 segundos para responder seu check-in da semana e contar "
+                    "como foram seus treinos, sono e recuperação — assim seu coach ajusta a próxima semana com precisão."
+                )
+            elif dia_semana_atual == 5:
+                titulo_lembrete = "📝 Fim de Semana · Check-in Semanal Pendente"
+                texto_lembrete = (
+                    "Bom fim de semana! Seu check-in desta semana ainda está aberto. "
+                    "Leva menos de 30 segundos para enviar e ajuda seu coach a acompanhar sua evolução."
+                )
+            else:
+                titulo_lembrete = "⏰ Último Dia · Check-in da Semana"
+                texto_lembrete = (
+                    "Domingo é o último dia do check-in desta semana! Responda rapidinho como foram seus treinos "
+                    "para o seu coach planejar sua próxima semana."
+                )
             st.markdown(f"""
-                <div class='coach-alert'>
+                <div class='coach-alert' style='border-color:rgba(249,192,61,0.5);'>
                     <div class='coach-alert-header'>
-                        <span class='coach-alert-label'>📝 Check-in da Semana</span>
+                        <span class='coach-alert-label'>{html.escape(titulo_lembrete)}</span>
                         <span class='coach-alert-dot'></span>
                     </div>
                     <div class='coach-alert-texto'>{html.escape(texto_lembrete)}</div>
                 </div>
             """, unsafe_allow_html=True)
-            if st.button("📝 Fazer meu check-in agora", key="btn_atalho_checkin_semanal", use_container_width=True):
+            st.markdown('<div class="btn-primary">', unsafe_allow_html=True)
+            if st.button("📝 Responder check-in agora", key="btn_atalho_checkin_semanal", use_container_width=True):
                 st.session_state.aba_ativa = 'checkin'
                 st.rerun()
+            st.markdown('</div>', unsafe_allow_html=True)
 
         col_t, col_d, col_c, col_e = st.columns(4)
         with col_t:
@@ -2575,6 +2746,24 @@ else:
                 "SEU <span style='color:#F9C03D;'>TREINO</span></h2>",
                 unsafe_allow_html=True
             )
+            if not st.session_state.get('treino_finalizado', False):
+                try:
+                    df_planos_aluno = ler_aba_opcional(
+                        ABA_PLANEJAMENTO_TREINOS,
+                        COLUNAS_PLANEJAMENTO,
+                        ler_sem_cache,
+                    )
+                    plano_aluno_atual = obter_plano_aluno(df_planos_aluno, st.session_state.email)
+                    if plano_aluno_atual is not None:
+                        sessoes_ciclo_aluno = contar_sessoes_no_ciclo(
+                            historico_geral,
+                            st.session_state.email,
+                            plano_aluno_atual.get("data_inicio"),
+                        )
+                        info_ciclo_aluno = avaliar_status_ciclo(plano_aluno_atual, sessoes_ciclo_aluno)
+                        render_resumo_ciclo_aluno(info_ciclo_aluno)
+                except Exception:
+                    pass
 
             try:
                 df_treinos = ler_planilha("planilha_treinos")
