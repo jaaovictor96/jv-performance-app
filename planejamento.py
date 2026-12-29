@@ -1182,7 +1182,31 @@ def render_cartao_planejamento_coach(
     return info
 
 
-def _render_item_notificacao_wpp(titulo_md: str, detalhe_txt: str, whatsapp_link: str) -> None:
+def _render_item_notificacao_wpp(
+    titulo_md: str,
+    detalhe_txt: str,
+    whatsapp_link: str,
+    on_abrir_aluno=None,
+    nome_aluno: str = "",
+    aba_destino: str = "resumo",
+    key_btn: str = "",
+) -> None:
+    if on_abrir_aluno is not None and nome_aluno:
+        col_info, col_abrir, col_btn = st.columns([2.8, 0.9, 1.1])
+        with col_info:
+            st.markdown(titulo_md)
+            if detalhe_txt:
+                st.caption(detalhe_txt)
+        with col_abrir:
+            if st.button("👤 Abrir", key=key_btn or f"abrir_al_{aba_destino}_{nome_aluno}", use_container_width=True):
+                on_abrir_aluno(nome_aluno, aba_destino)
+        with col_btn:
+            if whatsapp_link:
+                st.link_button("💬 WhatsApp", whatsapp_link, use_container_width=True)
+            else:
+                st.caption("Sem WhatsApp")
+        return
+
     col_info, col_btn = st.columns([3.3, 1.1])
     with col_info:
         st.markdown(titulo_md)
@@ -1195,7 +1219,7 @@ def _render_item_notificacao_wpp(titulo_md: str, detalhe_txt: str, whatsapp_link
             st.caption("Sem WhatsApp")
 
 
-def render_central_avisos_coach(notificacoes: dict) -> None:
+def render_central_avisos_coach(notificacoes: dict, on_abrir_aluno=None) -> None:
     """Painel enxuto de pendências para o topo da Visão Geral do Coach."""
     dados = notificacoes or {}
     vencidos = dados.get("treinos_vencidos") or []
@@ -1253,47 +1277,83 @@ def render_central_avisos_coach(notificacoes: dict) -> None:
 
     if vencidos:
         with st.expander(f"🔴 Treinos vencidos ({len(vencidos)})", expanded=(len(vencidos) <= 3)):
-            for item in vencidos:
+            for idx_item, item in enumerate(vencidos):
                 detalhe = f"{item['titulo_ciclo']} · {item['motivo']} · Progresso {item['progresso_txt']}"
                 if item.get("data_fim_txt"):
                     detalhe += f" · Fim {item['data_fim_txt']}"
-                _render_item_notificacao_wpp(f"**{item['nome']}**", detalhe, item.get("whatsapp_link", ""))
+                _render_item_notificacao_wpp(
+                    f"**{item['nome']}**",
+                    detalhe,
+                    item.get("whatsapp_link", ""),
+                    on_abrir_aluno=on_abrir_aluno,
+                    nome_aluno=item.get("nome", ""),
+                    aba_destino="treino",
+                    key_btn=f"aviso_abrir_venc_{idx_item}_{item.get('email', '')}",
+                )
 
     if a_vencer:
         with st.expander(f"🟡 Treinos a vencer ({len(a_vencer)})", expanded=False):
-            for item in a_vencer:
+            for idx_item, item in enumerate(a_vencer):
                 detalhe = f"{item['titulo_ciclo']} · {item['motivo']} · Progresso {item['progresso_txt']}"
                 if item.get("data_fim_txt"):
                     detalhe += f" · Fim {item['data_fim_txt']}"
-                _render_item_notificacao_wpp(f"**{item['nome']}**", detalhe, item.get("whatsapp_link", ""))
+                _render_item_notificacao_wpp(
+                    f"**{item['nome']}**",
+                    detalhe,
+                    item.get("whatsapp_link", ""),
+                    on_abrir_aluno=on_abrir_aluno,
+                    nome_aluno=item.get("nome", ""),
+                    aba_destino="treino",
+                    key_btn=f"aviso_abrir_avenc_{idx_item}_{item.get('email', '')}",
+                )
 
     if checkins:
         with st.expander(f"📝 Check-in pendente ({len(checkins)})", expanded=False):
-            for item in checkins:
+            for idx_item, item in enumerate(checkins):
                 _render_item_notificacao_wpp(
                     f"**{item['nome']}**",
                     item.get("rotulo", "🟡 Pendente"),
                     item.get("whatsapp_link", ""),
+                    on_abrir_aluno=on_abrir_aluno,
+                    nome_aluno=item.get("nome", ""),
+                    aba_destino="checkins",
+                    key_btn=f"aviso_abrir_ci_{idx_item}_{item.get('email', '')}",
                 )
 
     if pagamentos:
         with st.expander(f"💳 Pagamentos pendentes ({len(pagamentos)})", expanded=False):
-            for item in pagamentos:
+            for idx_item, item in enumerate(pagamentos):
                 partes = [item.get("status", "")]
                 if item.get("valor_txt") and item["valor_txt"] != "-":
                     partes.append(item["valor_txt"])
                 if item.get("vencimento_txt") and item["vencimento_txt"] != "-":
                     partes.append(f"Venc. {item['vencimento_txt']}")
                 detalhe = " · ".join(p for p in partes if p)
-                _render_item_notificacao_wpp(f"**{item['nome']}**", detalhe, item.get("whatsapp_link", ""))
+                _render_item_notificacao_wpp(
+                    f"**{item['nome']}**",
+                    detalhe,
+                    item.get("whatsapp_link", ""),
+                    on_abrir_aluno=on_abrir_aluno,
+                    nome_aluno=item.get("nome", ""),
+                    aba_destino="cadastro",
+                    key_btn=f"aviso_abrir_pag_{idx_item}_{item.get('email', '')}",
+                )
 
     if alertas_ci:
         with st.expander(f"⚠️ Alertas do último check-in ({len(alertas_ci)})", expanded=False):
-            for item in alertas_ci:
+            for idx_item, item in enumerate(alertas_ci):
                 detalhe = item.get("rotulo", "")
                 if item.get("detalhe"):
                     detalhe = f"{detalhe} — {item['detalhe']}" if detalhe else item["detalhe"]
-                _render_item_notificacao_wpp(f"**{item['nome']}**", detalhe, item.get("whatsapp_link", ""))
+                _render_item_notificacao_wpp(
+                    f"**{item['nome']}**",
+                    detalhe,
+                    item.get("whatsapp_link", ""),
+                    on_abrir_aluno=on_abrir_aluno,
+                    nome_aluno=item.get("nome", ""),
+                    aba_destino="checkins",
+                    key_btn=f"aviso_abrir_alerta_{idx_item}_{item.get('email', '')}",
+                )
 
 
 def render_resumo_ciclo_aluno(info_ciclo: dict) -> None:

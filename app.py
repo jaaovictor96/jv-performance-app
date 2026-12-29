@@ -1098,6 +1098,17 @@ else:
     ciclos_por_email_coach = {}
     df_checkins_coach_cache = None
     if st.session_state.email == EMAIL_COACH:
+        # Processa navegação disparada por botões (Central de Avisos / Voltar à Visão Geral)
+        # antes da instanciação dos selectboxes da sidebar para evitar conflito de estado.
+        nav_aluno_pendente = st.session_state.pop("_coach_nav_aluno", None)
+        nav_aba_pendente = st.session_state.pop("_coach_nav_aba", None)
+        if nav_aba_pendente:
+            st.session_state["aba_coach_aluno"] = nav_aba_pendente
+        if nav_aluno_pendente is not None:
+            if nav_aluno_pendente != "Nenhum aluno selecionado":
+                st.session_state["coach_filtrar_carteira_sidebar"] = "Todos"
+            st.session_state["coach_aluno_sidebar_select"] = nav_aluno_pendente
+
         st.sidebar.divider()
         st.sidebar.subheader("🛠 PAINEL DO COACH")
         st.sidebar.caption("Visão geral e movimentação de alunos")
@@ -1410,40 +1421,23 @@ else:
                         pagamentos_por_email,
                         alertas_checkin_por_email=alertas_checkin_por_email,
                     )
-                    render_central_avisos_coach(notificacoes_coach)
-
-                df_controle = pd.DataFrame(linhas_controle)
-                st.markdown('### 📌 Frequência')
-                if df_controle.empty:
-                    st.info('Nenhum aluno cadastrado.')
                 else:
-                    alertas_graves = df_controle[df_controle['_alerta_nivel'] >= 2]
-                    alertas_leves = df_controle[df_controle['_alerta_nivel'] == 1]
-                    if not alertas_graves.empty or not alertas_leves.empty:
-                        avisos_txt = []
-                        for _, r_al in alertas_graves.iterrows():
-                            det = f" ({r_al['_alerta_detalhe']})" if r_al['_alerta_detalhe'] else ""
-                            avisos_txt.append(f"🔴 **{r_al['Aluno']}**: dor no treino{det}")
-                        for _, r_al in alertas_leves.iterrows():
-                            det = f" ({r_al['_alerta_detalhe']})" if r_al['_alerta_detalhe'] else ""
-                            avisos_txt.append(f"🟡 **{r_al['Aluno']}**: {r_al['Atenção'].replace('🟡 ', '')}{det}")
-                        st.warning("Alertas do último check-in:\n\n" + "\n".join(f"- {item}" for item in avisos_txt))
-                    st.dataframe(
-                        df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(
-                            columns=['_ordem', '_dias_ordem', '_alerta_nivel', '_alerta_detalhe']
-                        ),
-                        hide_index=True,
-                        use_container_width=True
-                    )
+                    notificacoes_coach = {
+                        "treinos_vencidos": [],
+                        "treinos_a_vencer": [],
+                        "checkins_pendentes": [],
+                        "pagamentos_pendentes": [],
+                        "alertas_checkin": [],
+                        "total_pendencias": 0,
+                    }
 
-                st.markdown('### 💳 Pagamentos')
+                linhas_pag_resumo = []
+                total_previsto = 0.0
+                total_recebido = 0.0
+                total_aberto = 0.0
+                alertas_pag_coach = []
+                erro_pag_overview = None
                 try:
-                    linhas_pag_resumo = []
-                    total_previsto = 0.0
-                    total_recebido = 0.0
-                    total_aberto = 0.0
-                    alertas_pag_coach = []
-
                     for _, aluno_pag in df_alunos_overview.iterrows():
                         email_pag_row = str(aluno_pag.get('email', '')).strip().lower()
                         info_pag = pagamentos_por_email.get(email_pag_row) or status_pagamento_aluno(aluno_pag, df_pag_resumo)
@@ -1485,37 +1479,107 @@ else:
                             '_ordem': ordem_pag,
                             '_dias': dias_pag if dias_pag is not None else 9999,
                         })
+                except Exception as e:
+                    erro_pag_overview = e
 
-                    col_fin1, col_fin2, col_fin3 = st.columns(3)
-                    with col_fin1:
-                        st.metric("Previsto no mês", f"R$ {_formatar_numero_br(total_previsto, 2)}")
-                    with col_fin2:
-                        st.metric("Recebido", f"R$ {_formatar_numero_br(total_recebido, 2)}")
-                    with col_fin3:
-                        st.metric("Em aberto", f"R$ {_formatar_numero_br(total_aberto, 2)}")
+                # Cards KPI compactos no topo da Visão Geral
+                qtd_ativos_ov = len(df_alunos_overview)
+                qtd_treinos_att = len(notificacoes_coach.get("treinos_vencidos") or []) + len(notificacoes_coach.get("treinos_a_vencer") or [])
+                qtd_ci_pend = len(notificacoes_coach.get("checkins_pendentes") or [])
+                cor_treinos_kpi = "#FF5252" if len(notificacoes_coach.get("treinos_vencidos") or []) > 0 else ("#F9C03D" if qtd_treinos_att > 0 else "#4ade80")
+                st.markdown(f"""
+                    <div class='stat-row-4'>
+                        <div class='stat-box'>
+                            <div class='stat-val'>{qtd_ativos_ov}</div>
+                            <div class='stat-lbl'>Alunos</div>
+                        </div>
+                        <div class='stat-box'>
+                            <div class='stat-val' style='color:{cor_treinos_kpi};'>{qtd_treinos_att}</div>
+                            <div class='stat-lbl'>Treinos p/ Atualizar</div>
+                        </div>
+                        <div class='stat-box'>
+                            <div class='stat-val'>{qtd_ci_pend}</div>
+                            <div class='stat-lbl'>Check-ins Pendentes</div>
+                        </div>
+                        <div class='stat-box'>
+                            <div class='stat-val' style='color:#F9C03D;'>R$ {_formatar_numero_br(total_recebido, 0)}</div>
+                            <div class='stat-lbl'>Recebido no Mês</div>
+                        </div>
+                    </div>
+                """, unsafe_allow_html=True)
 
-                    if alertas_pag_coach:
-                        st.warning("Vencimentos que exigem atenção:\n\n" + "\n".join(f"- {a}" for a in alertas_pag_coach))
+                def _abrir_aluno_da_central(nome_alvo: str, aba_alvo: str):
+                    st.session_state["_coach_nav_aluno"] = str(nome_alvo).strip()
+                    st.session_state["_coach_nav_aba"] = aba_alvo
+                    st.rerun()
 
-                    df_pag_resumo_tabela = pd.DataFrame(linhas_pag_resumo)
-                    if df_pag_resumo_tabela.empty:
-                        st.info('Nenhum aluno para acompanhar pagamentos.')
+                if not df_alunos_overview.empty:
+                    render_central_avisos_coach(notificacoes_coach, on_abrir_aluno=_abrir_aluno_da_central)
+
+                # 2 abas limpas na Visão Geral (controladas por estado)
+                if st.session_state.get("aba_coach_overview") not in ("frequencia", "pagamentos"):
+                    st.session_state.aba_coach_overview = "frequencia"
+
+                col_ov1, col_ov2 = st.columns(2)
+                with col_ov1:
+                    ativa_ov_freq = st.session_state.aba_coach_overview == "frequencia"
+                    st.markdown(f'<div class="{"btn-primary" if ativa_ov_freq else ""}">', unsafe_allow_html=True)
+                    if st.button("📌 Frequência & Ciclos", key="coach_ov_tab_freq", use_container_width=True):
+                        st.session_state.aba_coach_overview = "frequencia"
+                        st.rerun()
+                    st.markdown('</div>', unsafe_allow_html=True)
+                with col_ov2:
+                    ativa_ov_pag = st.session_state.aba_coach_overview == "pagamentos"
+                    st.markdown(f'<div class="{"btn-primary" if ativa_ov_pag else ""}">', unsafe_allow_html=True)
+                    if st.button("💳 Pagamentos", key="coach_ov_tab_pag", use_container_width=True):
+                        st.session_state.aba_coach_overview = "pagamentos"
+                        st.rerun()
+                    st.markdown('</div>', unsafe_allow_html=True)
+
+                if st.session_state.aba_coach_overview == "frequencia":
+                    df_controle = pd.DataFrame(linhas_controle)
+                    if df_controle.empty:
+                        st.info('Nenhum aluno cadastrado.')
                     else:
                         st.dataframe(
-                            df_pag_resumo_tabela.sort_values(['_ordem', '_dias', 'Aluno']).drop(columns=['_ordem', '_dias']),
+                            df_controle.sort_values(['_ordem', '_dias_ordem'], ascending=[True, True]).drop(
+                                columns=['_ordem', '_dias_ordem', '_alerta_nivel', '_alerta_detalhe']
+                            ),
                             hide_index=True,
                             use_container_width=True
                         )
-                except Exception as e:
-                    st.error(f'Erro ao carregar pagamentos: {e}')
+                else:
+                    if erro_pag_overview is not None:
+                        st.error(f'Erro ao carregar pagamentos: {erro_pag_overview}')
+                    else:
+                        col_fin1, col_fin2, col_fin3 = st.columns(3)
+                        with col_fin1:
+                            st.metric("Previsto no mês", f"R$ {_formatar_numero_br(total_previsto, 2)}")
+                        with col_fin2:
+                            st.metric("Recebido", f"R$ {_formatar_numero_br(total_recebido, 2)}")
+                        with col_fin3:
+                            st.metric("Em aberto", f"R$ {_formatar_numero_br(total_aberto, 2)}")
 
-            st.divider()
+                        df_pag_resumo_tabela = pd.DataFrame(linhas_pag_resumo)
+                        if df_pag_resumo_tabela.empty:
+                            st.info('Nenhum aluno para acompanhar pagamentos.')
+                        else:
+                            st.dataframe(
+                                df_pag_resumo_tabela.sort_values(['_ordem', '_dias', 'Aluno']).drop(columns=['_ordem', '_dias']),
+                                hide_index=True,
+                                use_container_width=True
+                            )
+
+                st.caption('Selecione um aluno na barra lateral ou clique em "👤 Abrir" em um aviso acima para abrir a ficha completa.')
+                st.stop()
+
             if df_alunos_coach.empty:
                 st.info("Nenhum aluno cadastrado para acompanhamento.")
                 st.stop()
-            if nome_aluno_sidebar == 'Nenhum aluno selecionado':
-                st.info('Selecione um aluno na barra lateral para abrir o detalhe e fazer movimentações.')
-                st.stop()
+
+            if st.button("← Voltar à Visão Geral", key="btn_voltar_visao_geral"):
+                st.session_state["_coach_nav_aluno"] = "Nenhum aluno selecionado"
+                st.rerun()
 
             df_alunos_select = df_alunos_coach.sort_values('nome', key=lambda s: s.astype(str).str.lower()).copy()
             aluno_selecionado = df_alunos_select[

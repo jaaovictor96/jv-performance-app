@@ -1,6 +1,6 @@
 streamlit
 st-gsheets-connection
 pandas
-plotly
 reportlab
 extra-streamlit-components
+tzdata
