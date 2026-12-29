@@ -879,7 +879,62 @@ st.markdown(f"""
 
     [data-testid="stSidebar"] {{
         background: linear-gradient(180deg, rgba(12,11,11,0.99), rgba(10,9,9,0.99)) !important;
-        border-right: 1px solid rgba(255,255,255,0.04) !important;
+        border-right: 1px solid rgba(255,255,255,0.05) !important;
+    }}
+    [data-testid="stSidebar"] .sb-section-lbl {{
+        color: #777;
+        font-family: 'Inter', sans-serif;
+        font-size: 10px;
+        font-weight: 700;
+        letter-spacing: 1.4px;
+        text-transform: uppercase;
+        margin: 8px 0 5px;
+    }}
+    [data-testid="stSidebar"] div.stButton > button {{
+        background-color: rgba(24,23,23,0.92) !important;
+        color: #E5E5E5 !important;
+        border: 1px solid rgba(255,255,255,0.08) !important;
+        border-radius: 10px !important;
+        font-family: 'Inter', sans-serif !important;
+        font-weight: 600 !important;
+        font-size: 12px !important;
+        padding: 7px 10px !important;
+        min-height: 36px !important;
+        line-height: 1.3 !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        box-shadow: none !important;
+    }}
+    [data-testid="stSidebar"] div.stButton > button p {{
+        white-space: pre-line !important;
+        line-height: 1.3 !important;
+        font-size: 12px !important;
+        margin: 0 !important;
+    }}
+    [data-testid="stSidebar"] div.stButton > button:hover {{
+        border-color: rgba(249,192,61,0.45) !important;
+        color: #F9C03D !important;
+        background-color: rgba(249,192,61,0.07) !important;
+        transform: none !important;
+        box-shadow: none !important;
+    }}
+    [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"],
+    [data-testid="stSidebar"] button[kind="primary"] {{
+        background: rgba(249,192,61,0.14) !important;
+        border: 1px solid rgba(249,192,61,0.72) !important;
+        color: #F9C03D !important;
+        font-weight: 700 !important;
+        box-shadow: 0 2px 10px rgba(249,192,61,0.12) !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stHorizontalBlock"] div.stButton > button {{
+        justify-content: center !important;
+        text-align: center !important;
+        padding: 6px 4px !important;
+        font-size: 11px !important;
+        min-height: 32px !important;
+    }}
+    [data-testid="stSidebar"] [data-testid="stHorizontalBlock"] div.stButton > button p {{
+        font-size: 11px !important;
     }}
 
     hr {{ border-color: rgba(255,255,255,0.06) !important; margin: 20px 0 !important; }}
@@ -1070,26 +1125,13 @@ else:
 
     # ---- SIDEBAR ----
     st.sidebar.markdown(
-        "<p style='color:#F9C03D;font-family:Space Grotesk;font-weight:900;font-size:1rem;letter-spacing:2px;text-transform:uppercase;'>JV Performance</p>",
+        "<p style='color:#F9C03D;font-family:Space Grotesk;font-weight:900;font-size:1rem;letter-spacing:2px;text-transform:uppercase;margin-bottom:2px;'>JV Performance</p>",
         unsafe_allow_html=True
     )
     st.sidebar.markdown(
-        f"<p style='color:#555;font-family:Inter;font-size:11px;margin-top:-12px;'>{st.session_state.email}</p>",
+        f"<p style='color:#555;font-family:Inter;font-size:11px;margin-top:0;'>{st.session_state.email}</p>",
         unsafe_allow_html=True
     )
-    st.sidebar.divider()
-
-    if st.sidebar.button("↩ Sair", use_container_width=True):
-        limpar_login_persistente()
-        # Reseta estado para defaults
-        for k, v in defaults.items():
-            st.session_state[k] = v
-        # 3. saindo=True DEPOIS do reset (impede cookie de relogar)
-        st.session_state.saindo = True
-        time.sleep(0.3)
-        st.rerun()
-
-    st.sidebar.divider()
 
     # ---- PAINEL DO COACH ----
     ativar_dashboard = st.session_state.email == EMAIL_COACH
@@ -1099,7 +1141,6 @@ else:
     df_checkins_coach_cache = None
     if st.session_state.email == EMAIL_COACH:
         # Processa navegação disparada por botões (Central de Avisos / Voltar à Visão Geral)
-        # antes da instanciação dos selectboxes da sidebar para evitar conflito de estado.
         nav_aluno_pendente = st.session_state.pop("_coach_nav_aluno", None)
         nav_aba_pendente = st.session_state.pop("_coach_nav_aba", None)
         if nav_aba_pendente:
@@ -1109,25 +1150,84 @@ else:
                 st.session_state["coach_filtrar_carteira_sidebar"] = "Todos"
             st.session_state["coach_aluno_sidebar_select"] = nav_aluno_pendente
 
+        if st.session_state.get("coach_ordenar_por_sidebar") not in ("Vencimento de treinos", "Nome (A-Z)"):
+            st.session_state["coach_ordenar_por_sidebar"] = "Vencimento de treinos"
+        if st.session_state.get("coach_filtrar_carteira_sidebar") not in ("Todos", "Treino a vencer / vencido", "Check-in pendente"):
+            st.session_state["coach_filtrar_carteira_sidebar"] = "Todos"
+        if "coach_aluno_sidebar_select" not in st.session_state:
+            st.session_state["coach_aluno_sidebar_select"] = "Nenhum aluno selecionado"
+
         st.sidebar.divider()
-        st.sidebar.subheader("🛠 PAINEL DO COACH")
-        st.sidebar.caption("Visão geral e movimentação de alunos")
+        em_visao_geral = st.session_state.get("coach_aluno_sidebar_select", "Nenhum aluno selecionado") == "Nenhum aluno selecionado"
+        if st.sidebar.button(
+            "📊 Visão Geral",
+            key="sb_btn_visao_geral",
+            type="primary" if em_visao_geral else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state["coach_aluno_sidebar_select"] = "Nenhum aluno selecionado"
+            st.rerun()
+
+        st.sidebar.markdown("<div class='sb-section-lbl'>Ordenar por</div>", unsafe_allow_html=True)
+        col_ord1, col_ord2 = st.sidebar.columns(2)
+        with col_ord1:
+            if st.button(
+                "⏱ Vencimento",
+                key="sb_ord_venc",
+                type="primary" if st.session_state["coach_ordenar_por_sidebar"] == "Vencimento de treinos" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["coach_ordenar_por_sidebar"] = "Vencimento de treinos"
+                st.rerun()
+        with col_ord2:
+            if st.button(
+                "🔤 A–Z",
+                key="sb_ord_az",
+                type="primary" if st.session_state["coach_ordenar_por_sidebar"] == "Nome (A-Z)" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["coach_ordenar_por_sidebar"] = "Nome (A-Z)"
+                st.rerun()
+
+        st.sidebar.markdown("<div class='sb-section-lbl'>Filtrar carteira</div>", unsafe_allow_html=True)
+        col_fil1, col_fil2, col_fil3 = st.sidebar.columns(3)
+        with col_fil1:
+            if st.button(
+                "Todos",
+                key="sb_fil_todos",
+                type="primary" if st.session_state["coach_filtrar_carteira_sidebar"] == "Todos" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["coach_filtrar_carteira_sidebar"] = "Todos"
+                st.rerun()
+        with col_fil2:
+            if st.button(
+                "⚠️ Treino",
+                key="sb_fil_treino",
+                type="primary" if st.session_state["coach_filtrar_carteira_sidebar"] == "Treino a vencer / vencido" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["coach_filtrar_carteira_sidebar"] = "Treino a vencer / vencido"
+                st.rerun()
+        with col_fil3:
+            if st.button(
+                "📝 Check-in",
+                key="sb_fil_checkin",
+                type="primary" if st.session_state["coach_filtrar_carteira_sidebar"] == "Check-in pendente" else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["coach_filtrar_carteira_sidebar"] = "Check-in pendente"
+                st.rerun()
+
         apenas_ativos_coach = st.sidebar.checkbox(
-            "Mostrar apenas alunos ativos",
+            "Apenas alunos ativos",
             value=True,
             key="coach_apenas_ativos",
             help="Desmarque para exibir também ex-alunos/inativos na lista e nas tabelas."
         )
-        ordenar_por_sidebar = st.sidebar.selectbox(
-            "Ordenar por",
-            ["Vencimento de treinos", "Nome (A-Z)"],
-            key="coach_ordenar_por_sidebar",
-        )
-        filtrar_carteira_sidebar = st.sidebar.selectbox(
-            "Filtrar carteira",
-            ["Todos", "Treino a vencer / vencido", "Check-in pendente"],
-            key="coach_filtrar_carteira_sidebar",
-        )
+        ordenar_por_sidebar = st.session_state["coach_ordenar_por_sidebar"]
+        filtrar_carteira_sidebar = st.session_state["coach_filtrar_carteira_sidebar"]
+
         try:
             df_alunos_sidebar = ler_sem_cache("usuarios")
             df_planos_treino = ler_aba_opcional(
@@ -1151,6 +1251,13 @@ else:
                     ].copy()
 
                 df_alunos_sidebar['_nome_base'] = df_alunos_sidebar['nome'].fillna('').astype(str).str.strip()
+                nomes_validos_carteira = set(df_alunos_sidebar['_nome_base'].tolist())
+                if (
+                    st.session_state.get("coach_aluno_sidebar_select") != "Nenhum aluno selecionado"
+                    and st.session_state.get("coach_aluno_sidebar_select") not in nomes_validos_carteira
+                ):
+                    st.session_state["coach_aluno_sidebar_select"] = "Nenhum aluno selecionado"
+
                 ciclos_por_email_coach = status_ciclos_todos_alunos(
                     df_alunos_sidebar,
                     df_planos_treino,
@@ -1172,6 +1279,19 @@ else:
                         )
                     ].copy()
 
+                busca_sb = ""
+                if len(df_alunos_sidebar) > 5:
+                    busca_sb = st.sidebar.text_input(
+                        "Buscar aluno",
+                        placeholder="🔍 Buscar aluno...",
+                        key="coach_busca_sidebar",
+                        label_visibility="collapsed",
+                    ).strip().lower()
+                if busca_sb:
+                    df_lista_sidebar = df_lista_sidebar[
+                        df_lista_sidebar['_nome_base'].str.lower().str.contains(busca_sb, regex=False)
+                    ].copy()
+
                 linhas_sidebar = [row for _, row in df_lista_sidebar.iterrows()]
                 if ordenar_por_sidebar == "Vencimento de treinos":
                     linhas_sidebar.sort(
@@ -1183,44 +1303,54 @@ else:
                 else:
                     linhas_sidebar.sort(key=lambda r: r['_nome_base'].lower())
 
-                rotulos_sidebar_por_nome = {'Nenhum aluno selecionado': 'Nenhum aluno selecionado'}
-                opcoes_sidebar = ['Nenhum aluno selecionado']
-                for aluno_sb in linhas_sidebar:
-                    nome_base_sb = aluno_sb['_nome_base']
-                    if not nome_base_sb or nome_base_sb in rotulos_sidebar_por_nome:
-                        continue
-                    if not acesso_aluno_ativo(aluno_sb.get('acesso_ativo', True)):
-                        rotulo_sb = f"🔴 {nome_base_sb} · INATIVO"
-                    else:
-                        info_c_sb = ciclos_por_email_coach.get(aluno_sb['email']) or {}
-                        badge_sb = info_c_sb.get('badge_curto', '⚪')
-                        resumo_sb = info_c_sb.get('resumo_sidebar', 'Sem ciclo')
-                        rotulo_sb = f"{badge_sb} {nome_base_sb} · {resumo_sb}"
-                    rotulos_sidebar_por_nome[nome_base_sb] = rotulo_sb
-                    opcoes_sidebar.append(nome_base_sb)
-
-                if st.session_state.get("coach_aluno_sidebar_select") not in opcoes_sidebar:
-                    st.session_state["coach_aluno_sidebar_select"] = 'Nenhum aluno selecionado'
-
                 if df_alunos_sidebar.empty:
                     st.sidebar.info("Nenhum aluno cadastrado.")
                 else:
-                    if len(opcoes_sidebar) == 1 and filtrar_carteira_sidebar != "Todos":
-                        st.sidebar.caption("Nenhum aluno encontrado neste filtro.")
-                    nome_aluno_sidebar = st.sidebar.selectbox(
-                        "Aluno para movimentar",
-                        opcoes_sidebar,
-                        format_func=lambda opt: rotulos_sidebar_por_nome.get(opt, opt),
-                        key="coach_aluno_sidebar_select"
+                    itens_unicos_sb = []
+                    nomes_vistos_sb = set()
+                    for aluno_sb in linhas_sidebar:
+                        nome_base_sb = aluno_sb['_nome_base']
+                        if not nome_base_sb or nome_base_sb in nomes_vistos_sb:
+                            continue
+                        nomes_vistos_sb.add(nome_base_sb)
+                        itens_unicos_sb.append(aluno_sb)
+
+                    st.sidebar.markdown(
+                        f"<div class='sb-section-lbl'>Alunos ({len(itens_unicos_sb)})</div>",
+                        unsafe_allow_html=True,
                     )
-                    if nome_aluno_sidebar not in opcoes_sidebar:
-                        nome_aluno_sidebar = 'Nenhum aluno selecionado'
+                    if not itens_unicos_sb:
+                        st.sidebar.caption("Nenhum aluno encontrado neste filtro.")
+                    else:
+                        selecionado_atual = st.session_state.get("coach_aluno_sidebar_select", "Nenhum aluno selecionado")
+                        for idx_sb, aluno_sb in enumerate(itens_unicos_sb):
+                            nome_base_sb = aluno_sb['_nome_base']
+                            email_sb = aluno_sb['email']
+                            if not acesso_aluno_ativo(aluno_sb.get('acesso_ativo', True)):
+                                label_card = f"🔴 {nome_base_sb}\nINATIVO"
+                            else:
+                                info_c_sb = ciclos_por_email_coach.get(email_sb) or {}
+                                badge_sb = info_c_sb.get('badge_curto', '⚪')
+                                resumo_sb = info_c_sb.get('resumo_sidebar', 'Sem ciclo')
+                                label_card = f"{badge_sb} {nome_base_sb}\n{resumo_sb}"
+                            eh_selecionado = (selecionado_atual == nome_base_sb)
+                            if st.sidebar.button(
+                                label_card,
+                                key=f"sb_aluno_{idx_sb}_{email_sb}",
+                                type="primary" if eh_selecionado else "secondary",
+                                use_container_width=True,
+                            ):
+                                st.session_state["coach_aluno_sidebar_select"] = nome_base_sb
+                                st.rerun()
+
+                nome_aluno_sidebar = st.session_state.get("coach_aluno_sidebar_select", "Nenhum aluno selecionado")
             else:
                 st.sidebar.info("Nenhum aluno cadastrado.")
         except Exception:
             st.sidebar.warning("Não foi possível carregar os alunos agora.")
 
-        with st.sidebar.expander("Adicionar novo aluno", expanded=False):
+        st.sidebar.divider()
+        with st.sidebar.expander("➕ Adicionar novo aluno", expanded=False):
             with st.form("form_novo_aluno_sidebar", clear_on_submit=True):
                 novo_aluno_nome = st.text_input("Nome completo")
                 novo_aluno_email = st.text_input("E-mail").strip().lower()
@@ -1283,6 +1413,17 @@ else:
                             st.warning("O Google Sheets está temporariamente ocupado. Aguarde um minuto e tente novamente.")
                         else:
                             st.error(f"Não foi possível cadastrar o aluno: {e}")
+
+    st.sidebar.divider()
+    if st.sidebar.button("↩ Sair", key="btn_sair_sidebar_rodape", use_container_width=True):
+        limpar_login_persistente()
+        # Reseta estado para defaults
+        for k, v in defaults.items():
+            st.session_state[k] = v
+        # 3. saindo=True DEPOIS do reset (impede cookie de relogar)
+        st.session_state.saindo = True
+        time.sleep(0.3)
+        st.rerun()
 
     # ==========================================================
     # DASHBOARD DO COACH
